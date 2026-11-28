@@ -1184,7 +1184,6 @@ function currentWindow() {
   return window.__TAURI__?.window?.getCurrentWindow?.()
 }
 $('win-min').onclick = () => currentWindow()?.minimize()
-$('win-max').onclick = () => currentWindow()?.toggleMaximize()
 $('win-close').onclick = () => currentWindow()?.close()
 $('list').addEventListener('click', async (e) => {
   const row = e.target.closest('.row')
