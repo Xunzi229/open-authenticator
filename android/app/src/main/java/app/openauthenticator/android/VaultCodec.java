@@ -11,7 +11,9 @@ import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.util.Arrays;
 
+import javax.crypto.BadPaddingException;
 import javax.crypto.Cipher;
+import javax.crypto.IllegalBlockSizeException;
 import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 
@@ -41,6 +43,8 @@ final class VaultCodec {
     }
 
     static JSONObject decrypt(byte[] blob, String password) throws Exception {
+        if (password == null || password.isEmpty())
+            throw new IllegalArgumentException("请输入主密码");
         if (blob.length < 54 || blob.length > LIMIT || !Arrays.equals(Arrays.copyOf(blob, 4), MAGIC))
             throw new IllegalArgumentException("保险库格式无效");
         ByteBuffer input = ByteBuffer.wrap(blob).order(ByteOrder.BIG_ENDIAN);
@@ -54,9 +58,19 @@ final class VaultCodec {
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
             cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key, "AES"), new GCMParameterSpec(128, nonce));
             cipher.updateAAD(MAGIC);
-            byte[] plain = cipher.doFinal(blob, 38, blob.length - 38);
+            byte[] plain;
             try {
-                JSONObject payload = new JSONObject(new String(plain, StandardCharsets.UTF_8));
+                plain = cipher.doFinal(blob, 38, blob.length - 38);
+            } catch (BadPaddingException | IllegalBlockSizeException error) {
+                throw new IllegalArgumentException("主密码错误");
+            }
+            try {
+                JSONObject payload;
+                try {
+                    payload = new JSONObject(new String(plain, StandardCharsets.UTF_8));
+                } catch (org.json.JSONException error) {
+                    throw new IllegalArgumentException("保险库数据已损坏");
+                }
                 validate(payload);
                 return payload;
             } finally { Arrays.fill(plain, (byte) 0); }

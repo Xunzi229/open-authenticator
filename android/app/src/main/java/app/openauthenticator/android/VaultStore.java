@@ -53,6 +53,7 @@ final class VaultStore {
 
     void unlock(String candidate) throws Exception {
         if (!exists()) throw new IllegalStateException("还没有保险库");
+        if (candidate == null || candidate.isEmpty()) throw new IllegalArgumentException("请输入主密码");
         if (file.length() > VaultCodec.LIMIT) throw new IllegalArgumentException("保险库文件过大");
         if (failures > 0) Thread.sleep(Math.min(4000, 350L << Math.min(failures, 4)));
         try {
@@ -63,6 +64,7 @@ final class VaultStore {
 
     void verifyPassword(String candidate) throws Exception {
         if (!exists()) throw new IllegalStateException("还没有保险库");
+        if (candidate == null || candidate.isEmpty()) throw new IllegalArgumentException("请输入主密码");
         try { VaultCodec.decrypt(Files.readAllBytes(file.toPath()), candidate); }
         catch (Exception error) { throw new IllegalArgumentException("当前主密码错误"); }
     }
@@ -144,7 +146,14 @@ final class VaultStore {
 
     void replaceRemote(byte[] blob, String etag) throws Exception {
         checkLock();
-        JSONObject remote = VaultCodec.decrypt(blob, password);
+        JSONObject remote;
+        try {
+            remote = VaultCodec.decrypt(blob, password);
+        } catch (IllegalArgumentException error) {
+            if ("主密码错误".equals(error.getMessage()))
+                throw new IllegalArgumentException("远程文件无法用当前密码解密");
+            throw error;
+        }
         JSONObject current = settings(), received = remote.optJSONObject("settings");
         if (received == null) received = new JSONObject();
         for (String field : new String[]{"webdav_url", "webdav_user", "webdav_password", "webdav_path"}) received.put(field, current.optString(field));
@@ -155,6 +164,7 @@ final class VaultStore {
 
     void restoreFirst(byte[] blob, String masterPassword, String url, String user, String pass, String path, String etag) throws Exception {
         if (exists()) throw new IllegalStateException("本地保险库已存在");
+        if (masterPassword == null || masterPassword.isEmpty()) throw new IllegalArgumentException("请输入保险库主密码");
         JSONObject remote = VaultCodec.decrypt(blob, masterPassword);
         JSONObject settings = remote.optJSONObject("settings"); if (settings == null) settings = new JSONObject();
         settings.put("webdav_url", url).put("webdav_user", user).put("webdav_password", pass)

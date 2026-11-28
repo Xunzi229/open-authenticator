@@ -388,6 +388,7 @@ public final class MainActivity extends FragmentActivity {
         EditText finalConfirm = confirm;
         add(card, primaryButton(setup ? "创建保险库" : "解锁", () -> {
             String pass = password.getText().toString();
+            if (pass.isEmpty()) { password.setError("请输入主密码"); toast("请输入主密码"); return; }
             if (setup && !pass.equals(finalConfirm.getText().toString())) { toast("两次密码不一致"); return; }
             run(() -> { if (setup) store.setup(pass); else store.unlock(pass); }, () -> { render(); handleIntent(getIntent()); });
         }));
@@ -922,6 +923,7 @@ public final class MainActivity extends FragmentActivity {
                 .setView(content).setNegativeButton("取消", null)
                 .setPositiveButton("继续", (dialog, which) -> {
                     String candidate = field.getText().toString();
+                    if (candidate.isEmpty()) { toast("请输入主密码"); return; }
                     run(() -> store.verifyPassword(candidate), () -> action.accept(candidate));
                 }).show();
     }
@@ -1405,6 +1407,7 @@ public final class MainActivity extends FragmentActivity {
                 .setPositiveButton("拉取", (d, w) -> {
                     String base = url.getText().toString().trim(), remotePath = path.getText().toString().trim();
                     String username = user.getText().toString(), password = pass.getText().toString(), masterPassword = master.getText().toString();
+                    if (masterPassword.isEmpty()) { toast("请输入保险库主密码"); return; }
                     run(() -> {
                         WebDav.Download result = WebDav.get(base, remotePath, username, password);
                         store.restoreFirst(result.bytes, masterPassword, base, username, password, remotePath, result.etag);
