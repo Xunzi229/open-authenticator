@@ -5,6 +5,7 @@ mod popup;
 mod qr;
 mod totp;
 mod tray_position;
+mod update;
 mod vault;
 mod webdav;
 
@@ -197,6 +198,7 @@ fn snapshot(state: State<AppState>) -> Result<Value, String> {
         "accounts": pub_acc,
         "codes": codes,
         "remains": remains,
+        "version": update::current_version(),
         "settings": {
             "webdav_url": settings.webdav_url,
             "webdav_user": settings.webdav_user,
@@ -666,6 +668,29 @@ fn unlock_passwordless(state: State<AppState>) -> Result<Value, String> {
     ok(json!({}))
 }
 
+#[tauri::command]
+fn app_info() -> Result<Value, String> {
+    ok(json!({
+        "version": update::current_version(),
+        "project_url": update::PROJECT_URL,
+        "license_url": update::LICENSE_URL
+    }))
+}
+
+#[tauri::command]
+async fn check_update() -> Result<Value, String> {
+    let info = tauri::async_runtime::spawn_blocking(update::check_latest)
+        .await
+        .map_err(|e| e.to_string())??;
+    ok(info)
+}
+
+#[tauri::command]
+fn open_external(url: String) -> Result<Value, String> {
+    update::open_external(&url)?;
+    ok(json!({}))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
@@ -730,7 +755,10 @@ pub fn run() {
             bio_enable,
             bio_disable,
             unlock_bio,
-            unlock_passwordless
+            unlock_passwordless,
+            app_info,
+            check_update,
+            open_external
         ])
         .build(tauri::generate_context!())
         .expect("error while running tauri application");

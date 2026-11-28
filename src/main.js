@@ -8,6 +8,29 @@ const DEL = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke=
 
 let state = { accounts: [], codes: {}, remains: {}, settings: {}, shown: new Set(), q: '', export: null, qrPage: 0 }
 let bio = { available: false, enabled: false }
+const PROJECT_URL = 'https://github.com/Xunzi229/open-authenticator'
+const LICENSE_URL = 'https://opensource.org/license/mit/'
+const UPDATE_CACHE_KEY = 'oa-update-cache'
+const UPDATE_MIRROR_ON_KEY = 'oa-update-mirror-on'
+const UPDATE_MIRROR_PREFIX_KEY = 'oa-update-mirror-prefix'
+const UPDATE_CUSTOM_MIRRORS_KEY = 'oa-update-custom-mirrors'
+const BUILTIN_MIRRORS = [
+  { prefix: 'https://gh-proxy.com/', label: 'GitHub 镜像 · gh-proxy.com' },
+  { prefix: 'https://ghfast.top/', label: 'GitHub 镜像 · ghfast.top' },
+  { prefix: 'https://ghproxy.net/', label: 'GitHub 镜像 · ghproxy.net' },
+]
+const DEFAULT_MIRROR = BUILTIN_MIRRORS[0].prefix
+let updateState = {
+  version: '',
+  checking: false,
+  checkedAuto: false,
+  message: '',
+  result: null,
+  useMirror: true,
+  mirrorPrefix: DEFAULT_MIRROR,
+  customMirrors: [],
+}
+let refreshAboutCard = null
 let timer = null
 let clipTimer = null
 let isSetup = false
@@ -175,7 +198,12 @@ async function refresh() {
   state.codes = snap.codes || {}
   state.remains = snap.remains || {}
   state.settings = snap.settings || {}
+  if (snap.version && snap.version !== updateState.version) {
+    updateState.version = String(snap.version)
+    reconcileCachedUpdate()
+  }
   $('btn-lock').classList.toggle('hidden', !!state.settings.passwordless)
+  syncUpdateBadge()
   paintRing()
   paintList()
 }
@@ -247,6 +275,7 @@ function closeModal() {
   $('modal').removeAttribute('aria-labelledby')
   $('sheet').className = 'sheet'
   $('sheet').innerHTML = ''
+  refreshAboutCard = null
   state.export = null
   if (window._pasteQr) {
     document.removeEventListener('paste', window._pasteQr)
@@ -652,13 +681,231 @@ function readImportFile(file) {
   })
 }
 
+function parseSemver(raw) {
+  const m = String(raw || '').trim().match(/^[vV]?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+.*)?$/)
+  if (!m) return null
+  return { major: Number(m[1]), minor: Number(m[2]), patch: Number(m[3]), pre: !!m[4] }
+}
+
+function compareSemver(a, b) {
+  const pa = parseSemver(a)
+  const pb = parseSemver(b)
+  if (!pa || !pb) return 0
+  if (pa.major !== pb.major) return pa.major > pb.major ? 1 : -1
+  if (pa.minor !== pb.minor) return pa.minor > pb.minor ? 1 : -1
+  if (pa.patch !== pb.patch) return pa.patch > pb.patch ? 1 : -1
+  if (pa.pre !== pb.pre) return pa.pre ? -1 : 1
+  return 0
+}
+
+function hasAvailableUpdate() {
+  return !!(updateState.result && updateState.result.newer)
+}
+
+function normalizeMirrorPrefix(raw) {
+  const trimmed = String(raw || '').trim()
+  if (!trimmed) return ''
+  const testUrl = trimmed.includes('{url}') ? trimmed.replace('{url}', 'https://github.com/') : trimmed
+  let parsed
+  try { parsed = new URL(testUrl) } catch (_) { throw new Error('镜像地址格式无效') }
+  if (parsed.protocol !== 'https:' || !parsed.hostname) throw new Error('镜像地址需以 https:// 开头')
+  if (trimmed.includes('{url}')) return trimmed
+  return trimmed.endsWith('/') ? trimmed : trimmed + '/'
+}
+
+function isBuiltinMirror(prefix) {
+  return BUILTIN_MIRRORS.some((m) => m.prefix === prefix)
+}
+
+function mirrorDisplayName(prefix) {
+  if (!prefix) return 'GitHub 官方源'
+  const builtin = BUILTIN_MIRRORS.find((m) => m.prefix === prefix)
+  if (builtin) return builtin.label
+  try {
+    const host = new URL(prefix.replace('{url}', 'https://github.com/')).hostname
+    if (host) return '自定义镜像 · ' + host
+  } catch (_) {}
+  return prefix
+}
+
+function buildUpdateDownloadUrl(assetUrl) {
+  if (!assetUrl) return ''
+  if (!updateState.useMirror || !updateState.mirrorPrefix) return assetUrl
+  const prefix = normalizeMirrorPrefix(updateState.mirrorPrefix)
+  if (!prefix) return assetUrl
+  return prefix.includes('{url}') ? prefix.replace('{url}', assetUrl) : prefix + assetUrl
+}
+
+function loadUpdatePrefs() {
+  try {
+    const on = localStorage.getItem(UPDATE_MIRROR_ON_KEY)
+    updateState.useMirror = on === null ? true : on === '1'
+    const savedPrefix = localStorage.getItem(UPDATE_MIRROR_PREFIX_KEY)
+    if (savedPrefix) {
+      try { updateState.mirrorPrefix = normalizeMirrorPrefix(savedPrefix) || DEFAULT_MIRROR }
+      catch (_) { updateState.mirrorPrefix = DEFAULT_MIRROR }
+    }
+    const rawCustom = localStorage.getItem(UPDATE_CUSTOM_MIRRORS_KEY) || ''
+    updateState.customMirrors = []
+    for (const line of rawCustom.split('\n')) {
+      try {
+        const norm = normalizeMirrorPrefix(line)
+        if (norm && !isBuiltinMirror(norm) && !updateState.customMirrors.includes(norm)) {
+          updateState.customMirrors.push(norm)
+        }
+      } catch (_) {}
+    }
+    const rawCache = localStorage.getItem(UPDATE_CACHE_KEY)
+    if (rawCache) {
+      const cached = JSON.parse(rawCache)
+      if (cached && cached.latest_version && cached.release_url) {
+        updateState.result = { ...cached, newer: true }
+        updateState.message = `发现新版本 ${cached.latest_version}`
+      }
+    }
+  } catch (_) {}
+}
+
+function reconcileCachedUpdate() {
+  if (!updateState.version || !updateState.result) return
+  if (compareSemver(updateState.result.latest_version, updateState.version) <= 0) {
+    updateState.result = null
+    updateState.message = ''
+    try { localStorage.removeItem(UPDATE_CACHE_KEY) } catch (_) {}
+  }
+  syncUpdateBadge()
+}
+
+function saveUpdateMirrorPrefs() {
+  try {
+    localStorage.setItem(UPDATE_MIRROR_ON_KEY, updateState.useMirror ? '1' : '0')
+    localStorage.setItem(UPDATE_MIRROR_PREFIX_KEY, updateState.mirrorPrefix)
+    localStorage.setItem(UPDATE_CUSTOM_MIRRORS_KEY, updateState.customMirrors.join('\n'))
+  } catch (_) {}
+}
+
+function cacheUpdateResult(res) {
+  try {
+    if (res && res.newer) {
+      localStorage.setItem(UPDATE_CACHE_KEY, JSON.stringify({
+        latest_version: res.latest_version,
+        release_url: res.release_url,
+        asset_name: res.asset_name || '',
+        asset_url: res.asset_url || '',
+      }))
+    } else {
+      localStorage.removeItem(UPDATE_CACHE_KEY)
+    }
+  } catch (_) {}
+}
+
+function syncUpdateBadge() {
+  const has = hasAvailableUpdate()
+  const btn = $('btn-set')
+  if (btn) {
+    btn.classList.toggle('has-badge', has)
+    btn.title = has ? `设置（发现新版本 ${updateState.result.latest_version}）` : '设置'
+  }
+  $('sheet')?.querySelector('.settings-tabs [data-tab="about"]')?.classList.toggle('alert', has)
+}
+
+async function openExternalUrl(url, errEl = null) {
+  try {
+    await call('open_external', { url })
+  } catch (e) {
+    if (errEl) {
+      errEl.classList.remove('ok')
+      errEl.textContent = e.message
+    }
+  }
+}
+
+async function runUpdateCheck(silent = false) {
+  if (updateState.checking) return
+  updateState.checking = true
+  if (!silent) {
+    updateState.message = '正在联系 GitHub…'
+    if (refreshAboutCard) refreshAboutCard()
+  }
+  try {
+    const res = await call('check_update')
+    if (res.current_version) updateState.version = String(res.current_version)
+    updateState.result = {
+      latest_version: res.latest_version || '',
+      release_url: res.release_url || '',
+      asset_name: res.asset_name || '',
+      asset_url: res.asset_url || '',
+      newer: !!res.newer,
+    }
+    cacheUpdateResult(updateState.result)
+    updateState.message = updateState.result.newer
+      ? `发现新版本 ${updateState.result.latest_version}`
+      : `已是最新版本（${updateState.result.latest_version}）`
+  } catch (e) {
+    if (!silent) {
+      updateState.message = `检查失败：${e.message || '请检查网络'}`
+    }
+  } finally {
+    updateState.checking = false
+    syncUpdateBadge()
+    if (refreshAboutCard) refreshAboutCard()
+  }
+}
+
+function openAddMirrorPrompt() {
+  openPrompt(`
+    <h2>添加自定义镜像源</h2>
+    <p class="hint">输入以 https:// 开头的镜像前缀（将自动拼接完整 GitHub 下载地址），也支持 {url} 占位符。</p>
+    ${field('custom-mirror', '镜像地址', '', 'placeholder="https://gh-proxy.com/" spellcheck="false" autocomplete="off" autofocus')}
+    <p class="err" id="mirror-err"></p>
+    <div class="row-btns">
+      <button type="button" class="ghost" id="mirror-cancel">取消</button>
+      <button type="button" class="primary" id="mirror-ok">添加并使用</button>
+    </div>
+  `, closePrompt)
+  $('mirror-cancel').onclick = closePrompt
+  $('prompt').onclick = (e) => { if (e.target.id === 'prompt') dismissPrompt() }
+  const submit = () => {
+    const raw = $('prompt-sheet').querySelector('[name="custom-mirror"]')?.value || ''
+    if (!raw.trim()) {
+      $('mirror-err').textContent = '请输入镜像地址'
+      return
+    }
+    try {
+      const norm = normalizeMirrorPrefix(raw)
+      if (!isBuiltinMirror(norm) && !updateState.customMirrors.includes(norm)) {
+        updateState.customMirrors.push(norm)
+      }
+      updateState.mirrorPrefix = norm
+      updateState.useMirror = true
+      saveUpdateMirrorPrefs()
+      closePrompt()
+      if (refreshAboutCard) refreshAboutCard()
+    } catch (e) {
+      $('mirror-err').textContent = e.message
+    }
+  }
+  $('mirror-ok').onclick = submit
+  $('prompt-sheet').querySelector('[name="custom-mirror"]')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); submit() }
+  })
+}
+
 function openSettings(initialTab = 'general') {
   const tab = typeof initialTab === 'string' ? initialTab : 'general'
   const s = state.settings || {}
-  call('bio_status').then((b) => {
-    bio.available = !!b.available
-    bio.enabled = !!b.enabled
-  }).catch(() => {}).finally(() => renderSettings(s, tab))
+  Promise.allSettled([
+    call('bio_status').then((b) => {
+      bio.available = !!b.available
+      bio.enabled = !!b.enabled
+    }),
+    updateState.version ? Promise.resolve() : call('app_info').then((info) => {
+      if (info.version) {
+        updateState.version = String(info.version)
+        reconcileCachedUpdate()
+      }
+    }),
+  ]).finally(() => renderSettings(s, tab))
 }
 
 function bindThemeSeg() {
@@ -685,6 +932,7 @@ function renderSettings(s, initialTab = 'general') {
         <button type="button" role="tab" data-tab="general" aria-selected="true" class="on">常规<span class="tab-dot" aria-hidden="true"></span></button>
         <button type="button" role="tab" data-tab="sync" aria-selected="false">WebDAV<span class="tab-dot" aria-hidden="true"></span></button>
         <button type="button" role="tab" data-tab="security" aria-selected="false">安全<span class="tab-dot" aria-hidden="true"></span></button>
+        <button type="button" role="tab" data-tab="about" aria-selected="false"${hasAvailableUpdate() ? ' class="alert"' : ''}>关于<span class="tab-dot" aria-hidden="true"></span></button>
       </div>
     </div>
     <div class="sheet-body">
@@ -771,6 +1019,41 @@ function renderSettings(s, initialTab = 'general') {
             <button type="button" class="ghost" id="btn-pw">更新主密码</button>
           </div>
           <p class="err inline-msg" id="pw-err"></p>
+        </section>
+      </div>
+
+      <div class="pane" data-pane="about" role="tabpanel">
+        <p class="sec-title">应用信息</p>
+        <section class="block block-tight">
+          <div class="about-app-row">
+            <div class="about-mark">验</div>
+            <div class="set-row-copy">
+              <div class="set-row-title">验证器</div>
+              <div class="set-row-desc" id="about-ver">当前版本 v${esc(updateState.version || '1.0.10')}</div>
+            </div>
+          </div>
+        </section>
+
+        <p class="sec-title">更新</p>
+        <section class="block" id="about-update-card"></section>
+
+        <p class="sec-title">项目与许可</p>
+        <section class="block block-tight">
+          <div class="set-row">
+            <div class="set-row-copy">
+              <div class="set-row-title">开源项目</div>
+              <div class="set-row-desc about-url">${esc(PROJECT_URL)}</div>
+            </div>
+            <button type="button" class="ghost btn-sm" id="btn-open-repo">打开</button>
+          </div>
+          <div class="block-divider"></div>
+          <div class="set-row">
+            <div class="set-row-copy">
+              <div class="set-row-title">MIT License</div>
+              <div class="set-row-desc">Copyright © 2026 Xunzi229</div>
+            </div>
+            <button type="button" class="ghost btn-sm" id="btn-open-license">许可</button>
+          </div>
         </section>
       </div>
     </div>
@@ -1041,12 +1324,111 @@ function renderSettings(s, initialTab = 'general') {
       updatePassword()
     }
   })
+
+  const renderAboutUpdateCard = () => {
+    const card = $('about-update-card')
+    if (!card) return
+    const verEl = $('about-ver')
+    if (verEl && updateState.version) verEl.textContent = `当前版本 v${updateState.version}`
+    const hasUpdate = hasAvailableUpdate()
+    const res = updateState.result
+    const allMirrors = [
+      { prefix: '', label: 'GitHub 官方源' },
+      ...BUILTIN_MIRRORS,
+      ...updateState.customMirrors.map((p) => ({ prefix: p, label: mirrorDisplayName(p) })),
+    ]
+    const currentValue = updateState.useMirror ? updateState.mirrorPrefix : ''
+    const hasAsset = !!(res && res.asset_url)
+    const dlLabel = (updateState.useMirror ? '镜像下载 ' : '官方源下载 ') + (res?.latest_version || '') + ' 安装包'
+    card.innerHTML = `
+      <div class="set-row">
+        <div class="set-row-copy">
+          <div class="set-row-title">检查更新</div>
+        </div>
+        ${hasUpdate ? `<span class="update-pill">新版本 ${esc(res.latest_version)}</span>` : ''}
+      </div>
+      <p class="hint${hasUpdate ? ' update-alert-text' : ''}">${esc(updateState.message || '启动时自动检查 GitHub 最新正式版本')}</p>
+      ${hasUpdate ? `
+        <div class="row-btns tight">
+          <button type="button" class="primary" id="btn-update-dl">${esc(hasAsset ? dlLabel : `查看 ${res.latest_version} Release`)}</button>
+        </div>
+        <div class="row-btns tight">
+          <button type="button" class="ghost" id="btn-update-check"${updateState.checking ? ' disabled' : ''}>${updateState.checking ? '正在检查…' : '重新检查'}</button>
+          ${hasAsset ? '<button type="button" class="ghost" id="btn-update-release">查看 Release</button>' : ''}
+        </div>
+      ` : `
+        <div class="row-btns tight">
+          <button type="button" class="ghost" id="btn-update-check"${updateState.checking ? ' disabled' : ''}>${updateState.checking ? '正在检查…' : '检查更新'}</button>
+        </div>
+      `}
+      <div class="block-divider"></div>
+      <label class="check update-mirror-check">
+        <input type="checkbox" id="chk-update-mirror"${updateState.useMirror ? ' checked' : ''} />
+        <span>默认使用 GitHub 镜像下载安装包</span>
+      </label>
+      <div class="mirror-row">
+        <select id="sel-update-mirror" aria-label="选择下载源">
+          ${allMirrors.map((m) => `<option value="${esc(m.prefix)}"${m.prefix === currentValue ? ' selected' : ''}>${esc(m.label)}</option>`).join('')}
+        </select>
+        <button type="button" class="ghost btn-sm" id="btn-add-mirror">自定义源</button>
+      </div>
+      <p class="hint">${esc(updateState.useMirror
+        ? `当前将通过 ${updateState.mirrorPrefix} 加速，点击后跳转浏览器下载。`
+        : '当前将直接通过 GitHub 官方地址跳转浏览器下载。')}</p>
+      <p class="err inline-msg" id="update-err"></p>
+    `
+    $('btn-update-check').onclick = () => runUpdateCheck(false)
+    const dlBtn = $('btn-update-dl')
+    if (dlBtn) {
+      dlBtn.onclick = () => {
+        const errEl = $('update-err')
+        if (errEl) errEl.textContent = ''
+        if (!hasAsset) {
+          openExternalUrl(res.release_url, errEl)
+          return
+        }
+        try {
+          openExternalUrl(buildUpdateDownloadUrl(res.asset_url), errEl)
+        } catch (e) {
+          if (errEl) errEl.textContent = e.message
+        }
+      }
+    }
+    const relBtn = $('btn-update-release')
+    if (relBtn) relBtn.onclick = () => openExternalUrl(res.release_url, $('update-err'))
+    $('chk-update-mirror').onchange = (e) => {
+      updateState.useMirror = !!e.target.checked
+      saveUpdateMirrorPrefs()
+      renderAboutUpdateCard()
+    }
+    $('sel-update-mirror').onchange = (e) => {
+      const chosen = e.target.value
+      if (!chosen) {
+        updateState.useMirror = false
+      } else {
+        updateState.useMirror = true
+        updateState.mirrorPrefix = chosen
+      }
+      saveUpdateMirrorPrefs()
+      renderAboutUpdateCard()
+    }
+    $('btn-add-mirror').onclick = openAddMirrorPrompt
+    syncUpdateBadge()
+  }
+  refreshAboutCard = renderAboutUpdateCard
+  renderAboutUpdateCard()
+  $('btn-open-repo').onclick = () => openExternalUrl(PROJECT_URL, $('update-err'))
+  $('btn-open-license').onclick = () => openExternalUrl(LICENSE_URL, $('update-err'))
 }
 
 async function showApp() {
   $('gate').classList.add('hidden')
   $('app').classList.remove('hidden')
   await refresh()
+  if (!updateState.checkedAuto) {
+    updateState.checkedAuto = true
+    runUpdateCheck(true)
+  }
   if (timer) clearInterval(timer)
   timer = setInterval(async () => {
     try { await refresh() }
@@ -1223,6 +1605,8 @@ $('list').addEventListener('click', async (e) => {
 
 window.addEventListener('DOMContentLoaded', () => {
   applyTheme(currentTheme())
+  loadUpdatePrefs()
+  syncUpdateBadge()
   const boot = () => showGate().catch((e) => { $('gate-err').textContent = e.message })
   if (window.__TAURI__) boot()
   else setTimeout(boot, 80)
