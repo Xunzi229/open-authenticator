@@ -10,6 +10,10 @@ on:
         description: Run Android emulator launch check
         type: boolean
         default: false
+      release:
+        description: Build signed release APK instead of debug APK
+        type: boolean
+        default: false
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -80,18 +84,28 @@ jobs:
           test -n "$KEYSTORE_BASE64" || { echo 'ANDROID_DEBUG_KEYSTORE_BASE64 is missing'; exit 1; }
           printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/android-debug.keystore"
 
-      - name: Build debug APK
+      - name: Build APK
         working-directory: android
         env:
           ANDROID_DEBUG_KEYSTORE: ${{ runner.temp }}/android-debug.keystore
           ANDROID_DEBUG_STORE_PASSWORD: ${{ secrets.ANDROID_DEBUG_STORE_PASSWORD }}
           ANDROID_DEBUG_KEY_ALIAS: ${{ secrets.ANDROID_DEBUG_KEY_ALIAS }}
           ANDROID_DEBUG_KEY_PASSWORD: ${{ secrets.ANDROID_DEBUG_KEY_PASSWORD }}
-        run: bash gradlew :app:testDebugUnitTest :app:assembleDebug --stacktrace
+          BUILD_RELEASE: ${{ inputs.release }}
+        run: |
+          if [ "$BUILD_RELEASE" = "true" ]; then
+            bash gradlew :app:testReleaseUnitTest :app:assembleRelease --stacktrace
+          else
+            bash gradlew :app:testDebugUnitTest :app:assembleDebug --stacktrace
+          fi
 
       - name: Verify stable APK signature
+        env:
+          BUILD_RELEASE: ${{ inputs.release }}
         run: |
-          certificate="$($ANDROID_HOME/build-tools/35.0.0/apksigner verify --print-certs android/app/build/outputs/apk/debug/app-debug.apk | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')"
+          apk="android/app/build/outputs/apk/debug/app-debug.apk"
+          if [ "$BUILD_RELEASE" = "true" ]; then apk="android/app/build/outputs/apk/release/app-release.apk"; fi
+          certificate="$($ANDROID_HOME/build-tools/35.0.0/apksigner verify --print-certs "$apk" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')"
           test "$certificate" = '6c4def5e5fcec0c48f7ae33d0ba5952c1956acd2a03fb3a11017a02436e4473c' || { echo 'Android signing certificate changed'; exit 1; }
 
       - name: Smoke test Android launch
@@ -101,16 +115,18 @@ jobs:
           api-level: 30
           arch: x86_64
           script: |
-            adb install android/app/build/outputs/apk/debug/app-debug.apk
+            apk="android/app/build/outputs/apk/debug/app-debug.apk"
+            if [ "${{ inputs.release }}" = "true" ]; then apk="android/app/build/outputs/apk/release/app-release.apk"; fi
+            adb install "$apk"
             adb shell am start -W -n app.openauthenticator.android/.MainActivity
             sleep 5
             test -n "$(adb shell pidof app.openauthenticator.android)"
 
       - name: Upload temporary APK
-        if: ${{ !cancelled() && hashFiles('android/app/build/outputs/apk/debug/app-debug.apk') != '' }}
+        if: ${{ !cancelled() && (hashFiles('android/app/build/outputs/apk/debug/app-debug.apk') != '' || hashFiles('android/app/build/outputs/apk/release/app-release.apk') != '') }}
         uses: actions/upload-artifact@v4
         with:
-          name: open-authenticator-android-debug
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          name: ${{ inputs.release && 'open-authenticator-android-release' || 'open-authenticator-android-debug' }}
+          path: ${{ inputs.release && 'android/app/build/outputs/apk/release/app-release.apk' || 'android/app/build/outputs/apk/debug/app-debug.apk' }}
           if-no-files-found: error
           retention-days: 7

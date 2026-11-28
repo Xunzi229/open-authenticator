@@ -165,18 +165,18 @@ jobs:
           test -n "$KEYSTORE_BASE64" || { echo 'ANDROID_DEBUG_KEYSTORE_BASE64 is missing'; exit 1; }
           printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/android-debug.keystore"
 
-      - name: Build Android APK
+      - name: Build Android release APK
         working-directory: android
         env:
           ANDROID_DEBUG_KEYSTORE: ${{ runner.temp }}/android-debug.keystore
           ANDROID_DEBUG_STORE_PASSWORD: ${{ secrets.ANDROID_DEBUG_STORE_PASSWORD }}
           ANDROID_DEBUG_KEY_ALIAS: ${{ secrets.ANDROID_DEBUG_KEY_ALIAS }}
           ANDROID_DEBUG_KEY_PASSWORD: ${{ secrets.ANDROID_DEBUG_KEY_PASSWORD }}
-        run: bash gradlew :app:testDebugUnitTest :app:assembleDebug --stacktrace
+        run: bash gradlew :app:testReleaseUnitTest :app:assembleRelease --stacktrace
 
       - name: Verify stable APK signature
         run: |
-          certificate="$($ANDROID_HOME/build-tools/35.0.0/apksigner verify --print-certs android/app/build/outputs/apk/debug/app-debug.apk | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')"
+          certificate="$($ANDROID_HOME/build-tools/35.0.0/apksigner verify --print-certs android/app/build/outputs/apk/release/app-release.apk | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')"
           test "$certificate" = '6c4def5e5fcec0c48f7ae33d0ba5952c1956acd2a03fb3a11017a02436e4473c' || { echo 'Android signing certificate changed'; exit 1; }
 
       - name: Upload Android APK to release
@@ -185,6 +185,6 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           VERSION="$(jq -r .version package.json)"
-          APK="Authenticator_${VERSION}_android_debug.apk"
-          cp android/app/build/outputs/apk/debug/app-debug.apk "$APK"
+          APK="Authenticator_${VERSION}_android.apk"
+          cp android/app/build/outputs/apk/release/app-release.apk "$APK"
           gh release upload "$TAG" "$APK" --clobber

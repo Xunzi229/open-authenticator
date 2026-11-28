@@ -31,6 +31,10 @@ android {
         debug {
             if (System.getenv('ANDROID_DEBUG_KEYSTORE')) signingConfig signingConfigs.stableDebug
         }
+        release {
+            minifyEnabled false
+            if (System.getenv('ANDROID_DEBUG_KEYSTORE')) signingConfig signingConfigs.stableDebug
+        }
     }
 }
 
