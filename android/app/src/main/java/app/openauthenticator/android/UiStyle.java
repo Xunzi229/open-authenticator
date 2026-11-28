@@ -63,6 +63,7 @@ final class UiStyle {
         private final String kind;
         private final UiStyle style;
         private final int tint;
+        private boolean badge;
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
         IconButton(Context context, UiStyle style, String kind, String description, boolean filled, Runnable action) {
@@ -79,6 +80,12 @@ final class UiStyle {
             setClickable(true);
             if (filled) setBackground(rounded(style.fill, context, 9));
             setOnClickListener(view -> action.run());
+        }
+
+        void setBadge(boolean badge) {
+            if (this.badge == badge) return;
+            this.badge = badge;
+            invalidate();
         }
 
         @Override protected void onDraw(Canvas canvas) {
@@ -136,6 +143,16 @@ final class UiStyle {
                     canvas.drawArc(new RectF(8, 3, 16, 15), 180, 180, false, paint); break;
             }
             canvas.restore();
+            if (badge) {
+                float r = dp(getContext(), 4f);
+                float cx = getWidth() - dp(getContext(), 7f);
+                float cy = dp(getContext(), 7f);
+                paint.setStyle(Paint.Style.FILL);
+                paint.setColor(style.bg);
+                canvas.drawCircle(cx, cy, r + dp(getContext(), 1.3f), paint);
+                paint.setColor(style.danger);
+                canvas.drawCircle(cx, cy, r, paint);
+            }
         }
     }
 

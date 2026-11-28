@@ -73,6 +73,7 @@ public final class MainActivity extends FragmentActivity {
     private EditText search;
     private UiStyle style;
     private UiStyle.CountdownRing countdown;
+    private UiStyle.IconButton homeSettingsBtn;
     private final List<TextView> codeViews = new ArrayList<>();
     private final Set<String> revealed = new HashSet<>();
     private boolean settingsOpen;
@@ -82,6 +83,10 @@ public final class MainActivity extends FragmentActivity {
     private boolean updateChecking;
     private String updateMessage = "";
     private UpdateChecker.Result updateResult;
+    private boolean updateUseMirror = true;
+    private String updateMirrorPrefix = UpdateChecker.DEFAULT_MIRROR;
+    private final List<String> customMirrors = new ArrayList<>();
+    private boolean autoUpdateChecked;
     private SettingsDraft settingsDraft;
     private EditText settingsUrl, settingsUser, settingsPass, settingsPath, settingsLock, settingsClip;
     private CheckBox settingsClearPass;
@@ -107,6 +112,7 @@ public final class MainActivity extends FragmentActivity {
         deviceUnlock = new DeviceUnlock(this);
         style = new UiStyle(getPreferences(MODE_PRIVATE).getBoolean("dark_theme", false));
         showCodesByDefault = getPreferences(MODE_PRIVATE).getBoolean("show_codes_by_default", false);
+        loadUpdatePrefs();
         root = new LinearLayout(this); root.setOrientation(LinearLayout.VERTICAL);
         setContentView(root);
         autoUnlockInProgress = store.exists() && deviceUnlock.directEnabled();
@@ -205,10 +211,11 @@ public final class MainActivity extends FragmentActivity {
     private UiStyle.IconButton iconButton(String kind, String description, boolean filled, Runnable action) {
         return new UiStyle.IconButton(this, style, kind, description, filled, action);
     }
-    private void icon(LinearLayout parent, String kind, String description, boolean filled, Runnable action, int size) {
+    private UiStyle.IconButton icon(LinearLayout parent, String kind, String description, boolean filled, Runnable action, int size) {
         UiStyle.IconButton view = iconButton(kind, description, filled, action);
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(dp(size), dp(size)); params.leftMargin = dp(7);
         parent.addView(view, params);
+        return view;
     }
     private EditText input(String hint, String value, boolean secret) {
         EditText field = new EditText(this); field.setSingleLine(true); field.setText(value); field.setHint(hint); field.setTextSize(15);
@@ -272,14 +279,94 @@ public final class MainActivity extends FragmentActivity {
         sw.setOnCheckedChangeListener((buttonView, isChecked) -> onToggle.accept(isChecked));
         return sw;
     }
-    private CharSequence tabLabel(String label, boolean dirty) {
-        if (!dirty) return label;
+    private CharSequence tabLabel(String label, boolean dirty, boolean alert) {
+        if (!dirty && !alert) return label;
         android.text.SpannableString text = new android.text.SpannableString(label + " ●");
-        text.setSpan(new android.text.style.ForegroundColorSpan(style.accent),
+        text.setSpan(new android.text.style.ForegroundColorSpan(alert ? style.danger : style.accent),
                 label.length(), text.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         text.setSpan(new android.text.style.RelativeSizeSpan(0.6f),
                 label.length(), text.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         return text;
+    }
+    private boolean hasAvailableUpdate() {
+        return updateResult != null && updateResult.newer;
+    }
+    private void loadUpdatePrefs() {
+        android.content.SharedPreferences prefs = getPreferences(MODE_PRIVATE);
+        updateUseMirror = prefs.getBoolean("update_use_mirror", true);
+        String savedMirror = prefs.getString("update_mirror_prefix", UpdateChecker.DEFAULT_MIRROR);
+        try {
+            String normalized = UpdateChecker.normalizeMirrorPrefix(savedMirror);
+            updateMirrorPrefix = normalized.isEmpty() ? UpdateChecker.DEFAULT_MIRROR : normalized;
+        } catch (Exception ignored) {
+            updateMirrorPrefix = UpdateChecker.DEFAULT_MIRROR;
+        }
+        customMirrors.clear();
+        String savedCustom = prefs.getString("update_custom_mirrors", "");
+        for (String line : savedCustom.split("\n")) {
+            try {
+                String normalized = UpdateChecker.normalizeMirrorPrefix(line);
+                if (!normalized.isEmpty() && !isBuiltinMirror(normalized) && !customMirrors.contains(normalized))
+                    customMirrors.add(normalized);
+            } catch (Exception ignored) {}
+        }
+        String cachedVersion = prefs.getString("update_latest_version", "");
+        String cachedReleaseUrl = prefs.getString("update_release_url", "");
+        String cachedApkUrl = prefs.getString("update_apk_url", "");
+        String cachedApkName = prefs.getString("update_apk_name", "");
+        if (!cachedVersion.isEmpty() && !cachedReleaseUrl.isEmpty()) {
+            try {
+                if (UpdateChecker.compare(cachedVersion, BuildConfig.VERSION_NAME) > 0) {
+                    updateResult = new UpdateChecker.Result(cachedVersion, cachedReleaseUrl, cachedApkUrl, cachedApkName, true);
+                    updateMessage = "发现新版本 " + cachedVersion;
+                } else {
+                    clearCachedUpdate();
+                }
+            } catch (Exception ignored) {
+                clearCachedUpdate();
+            }
+        }
+    }
+    private boolean isBuiltinMirror(String prefix) {
+        for (String item : UpdateChecker.BUILTIN_MIRRORS) if (item.equals(prefix)) return true;
+        return false;
+    }
+    private void saveUpdateMirrorPrefs() {
+        StringBuilder joined = new StringBuilder();
+        for (int i = 0; i < customMirrors.size(); i++) {
+            if (i > 0) joined.append('\n');
+            joined.append(customMirrors.get(i));
+        }
+        getPreferences(MODE_PRIVATE).edit()
+                .putBoolean("update_use_mirror", updateUseMirror)
+                .putString("update_mirror_prefix", updateMirrorPrefix)
+                .putString("update_custom_mirrors", joined.toString())
+                .apply();
+    }
+    private void cacheUpdateResult(UpdateChecker.Result result) {
+        if (result != null && result.newer) {
+            getPreferences(MODE_PRIVATE).edit()
+                    .putString("update_latest_version", result.latestVersion)
+                    .putString("update_release_url", result.releaseUrl)
+                    .putString("update_apk_url", result.apkUrl)
+                    .putString("update_apk_name", result.apkName)
+                    .apply();
+        } else {
+            clearCachedUpdate();
+        }
+    }
+    private void clearCachedUpdate() {
+        getPreferences(MODE_PRIVATE).edit()
+                .remove("update_latest_version")
+                .remove("update_release_url")
+                .remove("update_apk_url")
+                .remove("update_apk_name")
+                .apply();
+    }
+    private void maybeAutoCheckUpdates() {
+        if (autoUpdateChecked || updateChecking) return;
+        autoUpdateChecked = true;
+        checkForUpdates(true);
     }
     private void onTextChanged(EditText field, Runnable action) {
         field.addTextChangedListener(new android.text.TextWatcher() {
@@ -303,7 +390,7 @@ public final class MainActivity extends FragmentActivity {
         root.setVisibility(View.VISIBLE);
         root.removeAllViews();
         root.setPadding(dp(16), dp(14), dp(16), dp(12)); applyWindowColors();
-        codeViews.clear(); countdown = null; body = null;
+        codeViews.clear(); countdown = null; body = null; homeSettingsBtn = null;
         if (autoUnlockInProgress) { unlockingScreen(); return; }
         if (!settingsOpen) {
             settingsUrl = null; settingsUser = null; settingsPass = null; settingsPath = null;
@@ -313,6 +400,7 @@ public final class MainActivity extends FragmentActivity {
         if (!store.unlocked()) { settingsOpen = false; aboutOpen = false; settingsDraft = null; revealed.clear(); authScreen(false); return; }
         try { store.checkLock(); } catch (Exception error) { settingsOpen = false; aboutOpen = false; settingsDraft = null; revealed.clear(); authScreen(false); return; }
         autoBiometricPrompted = false;
+        maybeAutoCheckUpdates();
         if (settingsOpen) { if (aboutOpen) renderAboutPage(); else renderSettingsPage(); return; }
         renderHome();
         updateScreenshotProtection();
@@ -346,7 +434,8 @@ public final class MainActivity extends FragmentActivity {
         toolbar.addView(searchBox, new LinearLayout.LayoutParams(0, dp(40), 1));
         icon(toolbar, "plus", "手动添加", true, this::addAccount, 40);
         icon(toolbar, "upload", "导入与迁移", true, this::menu, 40);
-        icon(toolbar, "settings", "设置", true, this::settingsDialog, 40);
+        homeSettingsBtn = icon(toolbar, "settings", hasAvailableUpdate() ? "设置（有新版本）" : "设置", true, this::settingsDialog, 40);
+        homeSettingsBtn.setBadge(hasAvailableUpdate());
         add(root, toolbar); gap(root, 12);
 
         ScrollView scroll = new ScrollView(this); scroll.setFillViewport(true);
@@ -1136,11 +1225,23 @@ public final class MainActivity extends FragmentActivity {
         };
         LinearLayout aboutRow = row();
         LinearLayout aboutCopy = column(); aboutCopy.setPadding(0, 0, dp(10), 0);
-        add(aboutCopy, text("关于项目", 14, true));
-        TextView aboutDesc = muted("v" + BuildConfig.VERSION_NAME + " · 检查更新与开源许可", 12);
+        boolean updateReady = hasAvailableUpdate();
+        TextView aboutTitle = text("", 14, true);
+        aboutTitle.setText(updateReady ? tabLabel("关于项目", false, true) : "关于项目");
+        add(aboutCopy, aboutTitle);
+        TextView aboutDesc = muted(updateReady
+                ? "发现新版本 " + updateResult.latestVersion + " · 点击下载更新"
+                : "v" + BuildConfig.VERSION_NAME + " · 检查更新与开源许可", 12);
+        if (updateReady) aboutDesc.setTextColor(style.danger);
         aboutDesc.setPadding(0, dp(2), 0, 0); add(aboutCopy, aboutDesc);
         equal(aboutRow, aboutCopy);
-        aboutRow.addView(compactButton("查看", openAbout), new LinearLayout.LayoutParams(-2, -2));
+        Button aboutAction = compactButton(updateReady ? "去更新" : "查看", openAbout);
+        if (updateReady) {
+            aboutAction.setBackground(UiStyle.rounded(style.accent, this, 10));
+            aboutAction.setTextColor(Color.WHITE);
+            aboutAction.setTypeface(null, Typeface.BOLD);
+        }
+        aboutRow.addView(aboutAction, new LinearLayout.LayoutParams(-2, -2));
         aboutCard.setClickable(true); aboutCard.setFocusable(true);
         aboutCard.setOnClickListener(v -> openAbout.run());
         add(aboutCard, aboutRow);
@@ -1263,9 +1364,9 @@ public final class MainActivity extends FragmentActivity {
                     || pass.getText().length() > 0
                     || clearPass.isChecked();
             boolean secDirty = next.getText().length() > 0 || confirm.getText().length() > 0;
-            tabButtons[SETTINGS_TAB_GENERAL].setText(tabLabel(tabNames[SETTINGS_TAB_GENERAL], generalDirty));
-            tabButtons[SETTINGS_TAB_SYNC].setText(tabLabel(tabNames[SETTINGS_TAB_SYNC], syncDirty));
-            tabButtons[SETTINGS_TAB_SECURITY].setText(tabLabel(tabNames[SETTINGS_TAB_SECURITY], secDirty));
+            tabButtons[SETTINGS_TAB_GENERAL].setText(tabLabel(tabNames[SETTINGS_TAB_GENERAL], generalDirty, hasAvailableUpdate()));
+            tabButtons[SETTINGS_TAB_SYNC].setText(tabLabel(tabNames[SETTINGS_TAB_SYNC], syncDirty, false));
+            tabButtons[SETTINGS_TAB_SECURITY].setText(tabLabel(tabNames[SETTINGS_TAB_SECURITY], secDirty, false));
         };
         onTextChanged(lock, updateDirty);
         onTextChanged(clip, updateDirty);
@@ -1319,15 +1420,83 @@ public final class MainActivity extends FragmentActivity {
 
         add(form, sectionTitle("更新"));
         LinearLayout updates = sectionCard(form);
-        add(updates, text("检查更新", 15, true)); gap(updates, 6);
-        add(updates, muted(updateMessage.isEmpty() ? "从 GitHub Releases 检查最新正式版本" : updateMessage, 12));
-        gap(updates, 10);
-        Button check = button(updateChecking ? "正在检查…" : "检查更新", this::checkForUpdates);
-        check.setEnabled(!updateChecking); add(updates, check);
-        if (updateResult != null && updateResult.newer) {
-            gap(updates, 9);
-            add(updates, primaryButton("查看 " + updateResult.latestVersion + " Release", () -> openWeb(updateResult.releaseUrl)));
+        boolean hasUpdate = hasAvailableUpdate();
+        LinearLayout updateHead = row();
+        TextView updateTitle = text("检查更新", 15, true);
+        equal(updateHead, updateTitle);
+        if (hasUpdate) {
+            TextView badgePill = text("新版本 " + updateResult.latestVersion, 11, true);
+            badgePill.setTextColor(Color.WHITE);
+            badgePill.setBackground(UiStyle.rounded(style.danger, this, 99));
+            badgePill.setPadding(dp(8), dp(3), dp(8), dp(3));
+            updateHead.addView(badgePill, new LinearLayout.LayoutParams(-2, -2));
         }
+        add(updates, updateHead); gap(updates, 6);
+        TextView statusText = muted(updateMessage.isEmpty() ? "启动时自动检查 GitHub 最新正式版本" : updateMessage, 12);
+        if (hasUpdate) statusText.setTextColor(style.danger);
+        add(updates, statusText);
+        gap(updates, 10);
+
+        if (hasUpdate) {
+            if (!updateResult.apkUrl.isEmpty()) {
+                String dlLabel = (updateUseMirror ? "镜像下载 " : "官方源下载 ") + updateResult.latestVersion + " 安装包";
+                add(updates, primaryButton(dlLabel, this::openUpdateDownload));
+                gap(updates, 8);
+                LinearLayout subBtns = row();
+                Button check = button(updateChecking ? "正在检查…" : "重新检查", () -> checkForUpdates(false));
+                check.setEnabled(!updateChecking);
+                Button viewRelease = button("查看 Release", () -> openWeb(updateResult.releaseUrl));
+                equal(subBtns, check);
+                subBtns.addView(new View(this), new LinearLayout.LayoutParams(dp(9), 1));
+                equal(subBtns, viewRelease);
+                add(updates, subBtns);
+            } else {
+                add(updates, primaryButton("查看 " + updateResult.latestVersion + " Release", () -> openWeb(updateResult.releaseUrl)));
+                gap(updates, 8);
+                Button check = button(updateChecking ? "正在检查…" : "重新检查", () -> checkForUpdates(false));
+                check.setEnabled(!updateChecking); add(updates, check);
+            }
+        } else {
+            Button check = button(updateChecking ? "正在检查…" : "检查更新", () -> checkForUpdates(false));
+            check.setEnabled(!updateChecking); add(updates, check);
+        }
+
+        divider(updates, 12);
+        CheckBox mirrorCheck = new CheckBox(this);
+        mirrorCheck.setText("默认使用 GitHub 镜像下载安装包");
+        mirrorCheck.setTextSize(14); mirrorCheck.setTextColor(style.text);
+        mirrorCheck.setChecked(updateUseMirror);
+        mirrorCheck.setButtonTintList(android.content.res.ColorStateList.valueOf(style.accent));
+        mirrorCheck.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            updateUseMirror = isChecked;
+            saveUpdateMirrorPrefs();
+            render();
+        });
+        add(updates, mirrorCheck);
+        gap(updates, 8);
+
+        LinearLayout mirrorRow = row();
+        String sourceText = updateUseMirror
+                ? UpdateChecker.mirrorDisplayName(updateMirrorPrefix)
+                : "GitHub 官方源";
+        Button sourceBtn = button(sourceText + "  ▾", this::pickUpdateMirror);
+        sourceBtn.setTextSize(13); sourceBtn.setMinHeight(dp(40)); sourceBtn.setMinimumHeight(dp(40));
+        sourceBtn.setMinWidth(0); sourceBtn.setMinimumWidth(0); sourceBtn.setStateListAnimator(null);
+        sourceBtn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        sourceBtn.setSingleLine(true);
+        sourceBtn.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        sourceBtn.setPadding(dp(12), dp(8), dp(12), dp(8));
+        sourceBtn.setBackground(UiStyle.outlined(style.bg, style.line, this, 10));
+        mirrorRow.addView(sourceBtn, new LinearLayout.LayoutParams(0, -2, 1));
+        mirrorRow.addView(new View(this), new LinearLayout.LayoutParams(dp(8), 1));
+        Button customBtn = compactButton("自定义源", this::addCustomMirrorDialog);
+        customBtn.setMinHeight(dp(40)); customBtn.setMinimumHeight(dp(40));
+        mirrorRow.addView(customBtn, new LinearLayout.LayoutParams(-2, -2));
+        add(updates, mirrorRow);
+        gap(updates, 6);
+        add(updates, muted(updateUseMirror
+                ? "当前下载将通过 " + updateMirrorPrefix + " 加速，点击安装包按钮后直接跳转浏览器下载。"
+                : "当前将直接通过 GitHub 官方地址跳转浏览器下载安装包。", 12));
 
         add(form, sectionTitle("项目地址"));
         LinearLayout project = sectionCard(form);
@@ -1341,23 +1510,105 @@ public final class MainActivity extends FragmentActivity {
         add(license, button("查看 MIT 许可全文", () -> openWeb("https://opensource.org/license/mit/")));
     }
 
-    private void checkForUpdates() {
+    private void openUpdateDownload() {
+        if (updateResult == null) return;
+        if (updateResult.apkUrl.isEmpty()) { openWeb(updateResult.releaseUrl); return; }
+        try {
+            String target = UpdateChecker.downloadUrl(updateResult.apkUrl, updateUseMirror, updateMirrorPrefix);
+            openWeb(target);
+        } catch (Exception error) {
+            toast(error.getMessage() == null ? "无法生成下载地址" : error.getMessage());
+        }
+    }
+
+    private void pickUpdateMirror() {
+        List<String> values = new ArrayList<>();
+        List<String> labels = new ArrayList<>();
+        values.add(""); labels.add("GitHub 官方源");
+        for (String builtin : UpdateChecker.BUILTIN_MIRRORS) {
+            values.add(builtin);
+            labels.add(UpdateChecker.mirrorDisplayName(builtin));
+        }
+        for (String custom : customMirrors) {
+            values.add(custom);
+            labels.add(UpdateChecker.mirrorDisplayName(custom));
+        }
+        String current = updateUseMirror ? updateMirrorPrefix : "";
+        int selected = Math.max(0, values.indexOf(current));
+        dialog().setTitle("选择下载源")
+                .setSingleChoiceItems(labels.toArray(new String[0]), selected, (d, which) -> {
+                    String chosen = values.get(which);
+                    if (chosen.isEmpty()) {
+                        updateUseMirror = false;
+                    } else {
+                        updateUseMirror = true;
+                        updateMirrorPrefix = chosen;
+                    }
+                    saveUpdateMirrorPrefs();
+                    d.dismiss();
+                    render();
+                })
+                .setNeutralButton("添加自定义源", (d, w) -> addCustomMirrorDialog())
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void addCustomMirrorDialog() {
+        LinearLayout form = column(); form.setPadding(dp(18), dp(8), dp(18), dp(6));
+        EditText field = labeledField(form, "镜像前缀地址", "例如 https://gh-proxy.com/", "", false);
+        add(form, muted("支持以 https:// 开头的镜像前缀（将自动拼接完整 GitHub 下载地址），也可使用 {url} 占位符。", 12));
+        AlertDialog popup = dialog().setTitle("添加自定义镜像源").setView(form)
+                .setNegativeButton("取消", null).setPositiveButton("添加并使用", null).create();
+        popup.setOnShowListener(d -> popup.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+            String raw = field.getText().toString().trim();
+            if (raw.isEmpty()) { field.setError("请输入镜像地址"); return; }
+            String normalized;
+            try { normalized = UpdateChecker.normalizeMirrorPrefix(raw); }
+            catch (Exception error) { field.setError(error.getMessage()); return; }
+            if (!isBuiltinMirror(normalized) && !customMirrors.contains(normalized)) customMirrors.add(normalized);
+            updateMirrorPrefix = normalized;
+            updateUseMirror = true;
+            saveUpdateMirrorPrefs();
+            popup.dismiss();
+            render();
+            toast("已切换为 " + UpdateChecker.mirrorDisplayName(normalized));
+        }));
+        popup.show();
+    }
+
+    private void checkForUpdates(boolean silent) {
         if (updateChecking) return;
-        updateChecking = true; updateMessage = "正在联系 GitHub…"; updateResult = null; render();
+        updateChecking = true;
+        if (!silent) {
+            updateMessage = "正在联系 GitHub…";
+            render();
+        }
         worker.submit(() -> {
             try {
                 UpdateChecker.Result found = UpdateChecker.check(BuildConfig.VERSION_NAME);
                 runOnUiThread(() -> {
+                    boolean hadUpdate = hasAvailableUpdate();
                     updateResult = found; updateChecking = false;
+                    cacheUpdateResult(found);
                     updateMessage = found.newer ? "发现新版本 " + found.latestVersion
                             : "已是最新版本（" + found.latestVersion + "）";
-                    if (aboutOpen) render();
+                    if (aboutOpen) {
+                        render();
+                    } else if (!settingsOpen && homeSettingsBtn != null) {
+                        homeSettingsBtn.setBadge(found.newer);
+                        homeSettingsBtn.setContentDescription(found.newer ? "设置（有新版本）" : "设置");
+                    } else if (settingsOpen && hadUpdate != found.newer) {
+                        captureSettingsDraft();
+                        render();
+                    }
                 });
             } catch (Exception error) {
                 runOnUiThread(() -> {
                     updateChecking = false;
-                    updateMessage = "检查失败：" + (error.getMessage() == null ? "请检查网络" : error.getMessage());
-                    if (aboutOpen) render();
+                    if (!silent) {
+                        updateMessage = "检查失败：" + (error.getMessage() == null ? "请检查网络" : error.getMessage());
+                        if (aboutOpen) render();
+                    }
                 });
             }
         });
