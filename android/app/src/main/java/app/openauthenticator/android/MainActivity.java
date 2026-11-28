@@ -25,6 +25,7 @@ import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -63,6 +64,7 @@ import java.util.concurrent.Executors;
 
 public final class MainActivity extends FragmentActivity {
     private static final int PICK_IMAGE = 1, PICK_TEXT = 2, SAVE_IMAGE = 3;
+    private static final int SETTINGS_TAB_GENERAL = 0, SETTINGS_TAB_SYNC = 1, SETTINGS_TAB_SECURITY = 2;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Handler handler = new Handler(Looper.getMainLooper());
     private VaultStore store;
@@ -75,6 +77,7 @@ public final class MainActivity extends FragmentActivity {
     private final Set<String> revealed = new HashSet<>();
     private boolean settingsOpen;
     private boolean aboutOpen;
+    private int settingsTab = SETTINGS_TAB_GENERAL;
     private int settingsScrollY;
     private boolean updateChecking;
     private String updateMessage = "";
@@ -240,8 +243,59 @@ public final class MainActivity extends FragmentActivity {
         card.setBackground(UiStyle.rounded(style.surface, this, 13)); add(parent, card); return card;
     }
     private EditText labeledField(LinearLayout parent, String label, String hint, String value, boolean secret) {
+        EditText field = compactLabeledField(parent, label, hint, value, secret);
+        gap(parent, 12); return field;
+    }
+    private EditText compactLabeledField(LinearLayout parent, String label, String hint, String value, boolean secret) {
         TextView title = muted(label, 12); title.setPadding(0, 0, 0, dp(6)); add(parent, title);
-        EditText field = input(hint, value, secret); add(parent, field); gap(parent, 12); return field;
+        EditText field = input(hint, value, secret); add(parent, field); return field;
+    }
+    private Button compactButton(String label, Runnable action) {
+        Button b = button(label, action);
+        b.setTextSize(13); b.setMinHeight(dp(34)); b.setMinimumHeight(dp(34));
+        b.setMinWidth(dp(64)); b.setMinimumWidth(dp(64));
+        b.setPadding(dp(14), dp(6), dp(14), dp(6));
+        return b;
+    }
+    private void divider(LinearLayout parent, int verticalMarginDp) {
+        View line = new View(this); line.setBackgroundColor(style.line);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, dp(1));
+        params.topMargin = dp(verticalMarginDp); params.bottomMargin = dp(verticalMarginDp);
+        parent.addView(line, params);
+    }
+    private Switch toggleSwitch(boolean checked, java.util.function.Consumer<Boolean> onToggle) {
+        Switch sw = new Switch(this);
+        sw.setChecked(checked); sw.setShowText(false);
+        int[][] states = new int[][]{new int[]{android.R.attr.state_checked}, new int[]{}};
+        sw.setTrackTintList(new android.content.res.ColorStateList(states, new int[]{style.accent, style.fill}));
+        sw.setThumbTintList(android.content.res.ColorStateList.valueOf(Color.WHITE));
+        sw.setOnCheckedChangeListener((buttonView, isChecked) -> onToggle.accept(isChecked));
+        return sw;
+    }
+    private CharSequence tabLabel(String label, boolean dirty) {
+        if (!dirty) return label;
+        android.text.SpannableString text = new android.text.SpannableString(label + " ●");
+        text.setSpan(new android.text.style.ForegroundColorSpan(style.accent),
+                label.length(), text.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        text.setSpan(new android.text.style.RelativeSizeSpan(0.6f),
+                label.length(), text.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        return text;
+    }
+    private void onTextChanged(EditText field, Runnable action) {
+        field.addTextChangedListener(new android.text.TextWatcher() {
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            public void onTextChanged(CharSequence s, int start, int before, int count) { action.run(); }
+            public void afterTextChanged(android.text.Editable value) {}
+        });
+    }
+    private static long parseNonNegativeSeconds(String raw, String fieldName) {
+        String trimmed = raw == null ? "" : raw.trim();
+        if (trimmed.isEmpty()) return 0L;
+        long parsed;
+        try { parsed = Long.parseLong(trimmed); }
+        catch (NumberFormatException error) { throw new IllegalArgumentException(fieldName + " 必须为整数"); }
+        if (parsed < 0) throw new IllegalArgumentException(fieldName + " 不能为负数");
+        return parsed;
     }
 
     private void render() {
@@ -950,7 +1004,7 @@ public final class MainActivity extends FragmentActivity {
     }
 
     private void settingsDialog() {
-        settingsOpen = true; aboutOpen = false; settingsScrollY = 0; settingsDraft = null; render();
+        settingsOpen = true; aboutOpen = false; settingsTab = SETTINGS_TAB_GENERAL; settingsScrollY = 0; settingsDraft = null; render();
     }
 
     private void captureSettingsDraft() {
@@ -967,97 +1021,218 @@ public final class MainActivity extends FragmentActivity {
         LinearLayout header = row();
         icon(header, "back", "返回验证码", false, () -> { settingsOpen = false; settingsDraft = null; render(); }, 40);
         LinearLayout headings = column(); headings.setPadding(dp(6), 0, 0, 0);
-        add(headings, text("设置", 25, true)); add(headings, muted("同步、安全与外观", 12));
+        add(headings, text("设置", 24, true)); add(headings, muted("常规、WebDAV 与安全", 12));
         equal(header, headings);
         icon(header, "lock", "锁定保险库", true, () -> { store.lock(); settingsOpen = false; settingsDraft = null; render(); }, 40);
         add(root, header); gap(root, 12);
 
+        LinearLayout tabBar = row(); tabBar.setPadding(dp(3), dp(3), dp(3), dp(3));
+        tabBar.setBackground(UiStyle.rounded(style.fill, this, 10));
+        Button[] tabButtons = new Button[3];
+        String[] tabNames = new String[]{"常规", "WebDAV", "安全"};
+        LinearLayout[] panes = new LinearLayout[3];
         ScrollView scroll = new ScrollView(this); scroll.setVerticalScrollBarEnabled(false);
-        LinearLayout form = column(); form.setPadding(0, 0, 0, dp(24)); scroll.addView(form);
+
+        Runnable[] applyTabHolder = new Runnable[1];
+        for (int i = 0; i < 3; i++) {
+            final int index = i;
+            Button tabBtn = button(tabNames[i], () -> {
+                if (settingsTab == index) return;
+                settingsTab = index;
+                settingsScrollY = 0;
+                applyTabHolder[0].run();
+                scroll.scrollTo(0, 0);
+            });
+            tabBtn.setTextSize(13); tabBtn.setMinHeight(dp(36)); tabBtn.setMinimumHeight(dp(36));
+            tabBtn.setMinWidth(0); tabBtn.setMinimumWidth(0); tabBtn.setStateListAnimator(null);
+            tabBtn.setPadding(dp(6), dp(6), dp(6), dp(6));
+            tabButtons[i] = tabBtn;
+            equal(tabBar, tabBtn);
+        }
+        add(root, tabBar); gap(root, 4);
+
+        LinearLayout form = column(); form.setPadding(0, 0, 0, dp(20)); scroll.addView(form);
         root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
         scroll.post(() -> scroll.scrollTo(0, settingsScrollY));
 
-        add(form, sectionTitle("外观"));
-        LinearLayout appearance = sectionCard(form);
-        add(appearance, text("主题", 15, true)); gap(appearance, 10);
-        LinearLayout themeOptions = row(); themeOptions.setPadding(dp(3), dp(3), dp(3), dp(3));
+        JSONObject current = store.settings(); SettingsDraft draft = settingsDraft;
+        String baseLock = String.valueOf(current.optLong("autolock_seconds", 180));
+        String baseClip = String.valueOf(current.optLong("clipboard_clear_seconds", 30));
+        String baseUrl = current.optString("webdav_url");
+        String baseUser = current.optString("webdav_user");
+        String basePath = current.optString("webdav_path", "/authenticator/vault.enc");
+        if (basePath.isEmpty()) basePath = "/authenticator/vault.enc";
+        boolean hasSavedPassword = !current.optString("webdav_password").isEmpty();
+
+        // Tab 0: 常规
+        LinearLayout generalPane = column();
+        panes[SETTINGS_TAB_GENERAL] = generalPane;
+        add(form, generalPane);
+
+        add(generalPane, sectionTitle("外观"));
+        LinearLayout appearance = sectionCard(generalPane);
+        LinearLayout themeRow = row();
+        LinearLayout themeCopy = column(); themeCopy.setPadding(0, 0, dp(10), 0);
+        add(themeCopy, text("界面主题", 14, true));
+        TextView themeDesc = muted("深色或浅色外观，即时生效", 12); themeDesc.setPadding(0, dp(2), 0, 0); add(themeCopy, themeDesc);
+        equal(themeRow, themeCopy);
+        LinearLayout themeOptions = row(); themeOptions.setPadding(dp(2), dp(2), dp(2), dp(2));
         themeOptions.setBackground(UiStyle.rounded(style.fill, this, 9));
-        Button light = button("浅色", () -> setDarkTheme(false));
         Button dark = button("深色", () -> setDarkTheme(true));
-        light.setBackground(UiStyle.rounded(style.dark ? style.fill : style.surface, this, 7));
-        dark.setBackground(UiStyle.rounded(style.dark ? style.surface : style.fill, this, 7));
-        light.setTextColor(style.dark ? style.muted : style.text);
+        Button light = button("浅色", () -> setDarkTheme(false));
+        for (Button tb : new Button[]{dark, light}) {
+            tb.setTextSize(12); tb.setMinHeight(dp(30)); tb.setMinimumHeight(dp(30));
+            tb.setMinWidth(0); tb.setMinimumWidth(0); tb.setStateListAnimator(null);
+            tb.setPadding(dp(6), dp(4), dp(6), dp(4));
+        }
+        dark.setBackground(UiStyle.rounded(style.dark ? style.surface : Color.TRANSPARENT, this, 7));
+        light.setBackground(UiStyle.rounded(style.dark ? Color.TRANSPARENT : style.surface, this, 7));
         dark.setTextColor(style.dark ? style.text : style.muted);
-        equal(themeOptions, light); equal(themeOptions, dark); add(appearance, themeOptions);
-        gap(appearance, 17);
-        CheckBox showCodes = new CheckBox(this); showCodes.setText("默认显示所有验证码");
-        showCodes.setTextSize(15); showCodes.setTextColor(style.text);
-        showCodes.setChecked(showCodesByDefault);
-        showCodes.setButtonTintList(android.content.res.ColorStateList.valueOf(style.accent));
-        showCodes.setOnCheckedChangeListener((button, checked) -> {
+        light.setTextColor(style.dark ? style.muted : style.text);
+        dark.setTypeface(null, style.dark ? Typeface.BOLD : Typeface.NORMAL);
+        light.setTypeface(null, style.dark ? Typeface.NORMAL : Typeface.BOLD);
+        equal(themeOptions, dark); equal(themeOptions, light);
+        themeRow.addView(themeOptions, new LinearLayout.LayoutParams(dp(112), -2));
+        add(appearance, themeRow);
+
+        divider(appearance, 12);
+        LinearLayout showCodesRow = row();
+        LinearLayout showCodesCopy = column(); showCodesCopy.setPadding(0, 0, dp(10), 0);
+        add(showCodesCopy, text("默认显示所有验证码", 14, true));
+        TextView showCodesDesc = muted("解锁进入首页即可查看全部动态验证码，仅作用于本机", 12);
+        showCodesDesc.setPadding(0, dp(2), 0, 0); add(showCodesCopy, showCodesDesc);
+        equal(showCodesRow, showCodesCopy);
+        Switch showCodesSwitch = toggleSwitch(showCodesByDefault, checked -> {
             showCodesByDefault = checked;
             if (!checked) revealed.clear();
             getPreferences(MODE_PRIVATE).edit().putBoolean("show_codes_by_default", checked).apply();
         });
-        add(appearance, showCodes);
-        add(appearance, muted("开启后解锁进入首页即可查看全部动态验证码；此设置只作用于本机。", 12));
+        showCodesRow.addView(showCodesSwitch, new LinearLayout.LayoutParams(-2, -2));
+        showCodesRow.setClickable(true); showCodesRow.setFocusable(true);
+        showCodesRow.setOnClickListener(v -> showCodesSwitch.toggle());
+        add(appearance, showCodesRow);
 
-        JSONObject current = store.settings(); SettingsDraft draft = settingsDraft;
-        add(form, sectionTitle("常规"));
-        LinearLayout general = sectionCard(form);
-        EditText lock = labeledField(general, "自动锁定（秒）", "180", draft == null ? String.valueOf(current.optLong("autolock_seconds", 180)) : draft.lock, false);
-        EditText clip = labeledField(general, "清空剪贴板（秒）", "30", draft == null ? String.valueOf(current.optLong("clipboard_clear_seconds", 30)) : draft.clip, false);
-        lock.setInputType(InputType.TYPE_CLASS_NUMBER); clip.setInputType(InputType.TYPE_CLASS_NUMBER);
-        add(general, muted("填 0 表示关闭对应功能。", 12));
+        add(generalPane, sectionTitle("锁定与剪贴板"));
+        LinearLayout general = sectionCard(generalPane);
+        LinearLayout timersRow = row();
+        LinearLayout lockCol = column();
+        EditText lock = compactLabeledField(lockCol, "自动锁定（秒）", "180", draft == null ? baseLock : draft.lock, false);
+        lock.setInputType(InputType.TYPE_CLASS_NUMBER);
+        equal(timersRow, lockCol);
+        timersRow.addView(new View(this), new LinearLayout.LayoutParams(dp(10), 1));
+        LinearLayout clipCol = column();
+        EditText clip = compactLabeledField(clipCol, "清空剪贴板（秒）", "30", draft == null ? baseClip : draft.clip, false);
+        clip.setInputType(InputType.TYPE_CLASS_NUMBER);
+        equal(timersRow, clipCol);
+        add(general, timersRow); gap(general, 8);
+        add(general, muted("填 0 表示关闭对应计时。", 12));
 
-        add(form, sectionTitle("解锁方式"));
-        LinearLayout security = sectionCard(form);
-        add(security, text("指纹解锁", 15, true)); gap(security, 5);
-        add(security, muted(deviceUnlock.biometricEnabled()
-                ? "已开启 · 锁定后可用指纹解锁"
-                : "使用设备指纹解锁保险库", 12)); gap(security, 9);
-        add(security, button(deviceUnlock.biometricEnabled() ? "关闭指纹解锁" : "开启指纹解锁", this::toggleBiometricUnlock));
-        gap(security, 18);
-        add(security, text("免密码进入", 15, true)); gap(security, 5);
-        add(security, muted(deviceUnlock.directEnabled()
-                ? "已开启 · 打开应用时直接进入，自动锁定暂停"
-                : "打开应用时直接进入，无需输入主密码", 12)); gap(security, 9);
-        add(security, button(deviceUnlock.directEnabled() ? "关闭免密码进入" : "开启免密码进入", this::toggleDirectUnlock));
-        gap(security, 8);
-        add(security, muted("开启前优先验证已启用的指纹，也可使用主密码。凭据只保存在这台设备的 Android 密钥库中。", 12));
+        add(generalPane, sectionTitle("关于"));
+        LinearLayout aboutCard = sectionCard(generalPane);
+        Runnable openAbout = () -> {
+            settingsScrollY = scroll.getScrollY(); captureSettingsDraft(); aboutOpen = true; render();
+        };
+        LinearLayout aboutRow = row();
+        LinearLayout aboutCopy = column(); aboutCopy.setPadding(0, 0, dp(10), 0);
+        add(aboutCopy, text("关于项目", 14, true));
+        TextView aboutDesc = muted("v" + BuildConfig.VERSION_NAME + " · 检查更新与开源许可", 12);
+        aboutDesc.setPadding(0, dp(2), 0, 0); add(aboutCopy, aboutDesc);
+        equal(aboutRow, aboutCopy);
+        aboutRow.addView(compactButton("查看", openAbout), new LinearLayout.LayoutParams(-2, -2));
+        aboutCard.setClickable(true); aboutCard.setFocusable(true);
+        aboutCard.setOnClickListener(v -> openAbout.run());
+        add(aboutCard, aboutRow);
 
-        add(form, sectionTitle("WEBDAV 同步"));
-        LinearLayout sync = sectionCard(form);
-        boolean configured = !current.optString("webdav_url").trim().isEmpty();
+        // Tab 1: WebDAV
+        LinearLayout syncPane = column();
+        panes[SETTINGS_TAB_SYNC] = syncPane;
+        add(form, syncPane);
+
+        add(syncPane, sectionTitle("服务器配置"));
+        LinearLayout sync = sectionCard(syncPane);
+        boolean configured = !baseUrl.trim().isEmpty();
         TextView status = text(configured ? "●  已配置 · 新账号自动上传" : "●  尚未配置", 13, true);
-        status.setTextColor(configured ? style.ok : style.muted); add(sync, status); gap(sync, 13);
-        EditText url = labeledField(sync, "服务器地址", "https://dav.example.com/", draft == null ? current.optString("webdav_url") : draft.url, false);
-        EditText user = labeledField(sync, "用户名", "WebDAV 用户名", draft == null ? current.optString("webdav_user") : draft.user, false);
-        EditText pass = labeledField(sync, "应用密码", "留空保持已保存的密码", draft == null ? "" : draft.pass, true);
-        EditText path = labeledField(sync, "远程文件", "/authenticator/vault.enc", draft == null ? current.optString("webdav_path", "/authenticator/vault.enc") : draft.path, false);
+        status.setTextColor(configured ? style.ok : style.muted); add(sync, status); gap(sync, 12);
+        EditText url = labeledField(sync, "服务器地址", "https://dav.example.com/", draft == null ? baseUrl : draft.url, false);
+        LinearLayout credRow = row();
+        LinearLayout userCol = column();
+        EditText user = compactLabeledField(userCol, "用户名", "WebDAV 用户名", draft == null ? baseUser : draft.user, false);
+        equal(credRow, userCol);
+        credRow.addView(new View(this), new LinearLayout.LayoutParams(dp(10), 1));
+        LinearLayout passCol = column();
+        EditText pass = compactLabeledField(passCol, "密码", hasSavedPassword ? "已保存，留空不改" : "未设置", draft == null ? "" : draft.pass, true);
+        equal(credRow, passCol);
+        add(sync, credRow); gap(sync, 12);
+        EditText path = compactLabeledField(sync, "远程文件", "/authenticator/vault.enc", draft == null ? basePath : draft.path, false);
         CheckBox clearPass = new CheckBox(this); clearPass.setText("清除已保存的 WebDAV 密码");
         clearPass.setTextSize(13); clearPass.setTextColor(style.text);
-        clearPass.setChecked(draft != null && draft.clearPass);
-        clearPass.setButtonTintList(android.content.res.ColorStateList.valueOf(style.accent)); add(sync, clearPass);
-        settingsUrl = url; settingsUser = user; settingsPass = pass; settingsPath = path;
-        settingsLock = lock; settingsClip = clip; settingsClearPass = clearPass;
-        gap(sync, 10);
+        clearPass.setChecked(hasSavedPassword && draft != null && draft.clearPass);
+        clearPass.setButtonTintList(android.content.res.ColorStateList.valueOf(style.accent));
+        clearPass.setVisibility(hasSavedPassword ? View.VISIBLE : View.GONE);
+        LinearLayout.LayoutParams clearParams = new LinearLayout.LayoutParams(-1, -2);
+        clearParams.topMargin = dp(8);
+        sync.addView(clearPass, clearParams);
+
+        add(syncPane, sectionTitle("云端同步"));
+        LinearLayout syncActionCard = sectionCard(syncPane);
         LinearLayout syncActions = row();
-        Button down = button("拉取远程", () -> dialog()
+        Button down = button("从云端拉取", () -> dialog()
                 .setTitle("拉取远程保险库？")
                 .setMessage("远程账号将替换本地账号。操作前会保存一份本地加密备份。")
                 .setNegativeButton("取消", null)
                 .setPositiveButton("拉取", (dialog, which) -> saveSettings(url, user, pass, path, lock, clip, clearPass, false)).show());
-        Button up = button("上传本地", () -> saveSettings(url, user, pass, path, lock, clip, clearPass, true));
+        Button up = button("上传到云端", () -> saveSettings(url, user, pass, path, lock, clip, clearPass, true));
         equal(syncActions, down);
-        View space = new View(this); syncActions.addView(space, new LinearLayout.LayoutParams(dp(9), 1));
-        equal(syncActions, up); add(sync, syncActions); gap(sync, 8);
-        add(sync, muted("上传会检查远程版本；如有冲突，请先确认各端改动。", 12));
+        syncActions.addView(new View(this), new LinearLayout.LayoutParams(dp(9), 1));
+        equal(syncActions, up); add(syncActionCard, syncActions); gap(syncActionCard, 8);
+        add(syncActionCard, muted("拉取或上传前会自动保存上方 WebDAV 配置；上传会检查远程版本。", 12));
 
-        add(form, sectionTitle("主密码"));
-        LinearLayout passwordCard = sectionCard(form);
-        EditText next = labeledField(passwordCard, "新密码", "至少 8 位", "", true);
-        EditText confirm = labeledField(passwordCard, "确认新密码", "再次输入新密码", "", true);
+        // Tab 2: 安全
+        LinearLayout securityPane = column();
+        panes[SETTINGS_TAB_SECURITY] = securityPane;
+        add(form, securityPane);
+
+        add(securityPane, sectionTitle("系统解锁"));
+        LinearLayout security = sectionCard(securityPane);
+        LinearLayout bioRow = row();
+        LinearLayout bioCopy = column(); bioCopy.setPadding(0, 0, dp(10), 0);
+        add(bioCopy, text("指纹解锁", 14, true));
+        TextView bioDesc = muted(deviceUnlock.biometricEnabled()
+                ? "已开启 · 锁定和二次验证可用"
+                : "使用设备指纹解锁保险库", 12);
+        bioDesc.setPadding(0, dp(2), 0, 0); add(bioCopy, bioDesc);
+        equal(bioRow, bioCopy);
+        bioRow.addView(compactButton(deviceUnlock.biometricEnabled() ? "关闭" : "开启", this::toggleBiometricUnlock),
+                new LinearLayout.LayoutParams(-2, -2));
+        add(security, bioRow);
+
+        divider(security, 12);
+        LinearLayout directRow = row();
+        LinearLayout directCopy = column(); directCopy.setPadding(0, 0, dp(10), 0);
+        add(directCopy, text("免密码进入", 14, true));
+        TextView directDesc = muted(deviceUnlock.directEnabled()
+                ? "已开启 · 打开直接进入，自动锁定暂停"
+                : "打开应用时直接进入，无需主密码", 12);
+        directDesc.setPadding(0, dp(2), 0, 0); add(directCopy, directDesc);
+        equal(directRow, directCopy);
+        directRow.addView(compactButton(deviceUnlock.directEnabled() ? "关闭" : "开启", this::toggleDirectUnlock),
+                new LinearLayout.LayoutParams(-2, -2));
+        add(security, directRow);
+
+        divider(security, 10);
+        add(security, muted("开启前优先验证已启用的指纹或主密码。凭据仅保存在本机 Android 密钥库中。", 12));
+
+        add(securityPane, sectionTitle("修改主密码"));
+        LinearLayout passwordCard = sectionCard(securityPane);
+        LinearLayout pwRow = row();
+        LinearLayout nextCol = column();
+        EditText next = compactLabeledField(nextCol, "新密码", "至少 8 位", "", true);
+        equal(pwRow, nextCol);
+        pwRow.addView(new View(this), new LinearLayout.LayoutParams(dp(10), 1));
+        LinearLayout confirmCol = column();
+        EditText confirm = compactLabeledField(confirmCol, "确认新密码", "再次输入", "", true);
+        equal(pwRow, confirmCol);
+        add(passwordCard, pwRow); gap(passwordCard, 12);
         add(passwordCard, button("更新主密码", () -> {
             String newValue = next.getText().toString();
             if (!newValue.equals(confirm.getText().toString())) { confirm.setError("两次密码不一致"); return; }
@@ -1070,16 +1245,56 @@ public final class MainActivity extends FragmentActivity {
                 toast("主密码已更新；请重新同步其他设备，并按需重新开启快捷解锁");
             }));
         }));
-        gap(passwordCard, 8); add(passwordCard, muted("更新时优先验证已启用的指纹，也可使用当前主密码。修改后需要让其他设备使用新密码重新同步。", 12));
+        gap(passwordCard, 8);
+        add(passwordCard, muted("更新时优先验证已启用的指纹或当前主密码；修改后其他设备需用新密码重新同步。", 12));
 
-        add(form, sectionTitle("关于"));
-        LinearLayout aboutCard = sectionCard(form);
-        add(aboutCard, text("关于项目", 15, true)); gap(aboutCard, 5);
-        add(aboutCard, muted("版本、检查更新、项目地址与开源许可", 12)); gap(aboutCard, 10);
-        add(aboutCard, button("查看关于项目", () -> {
-            settingsScrollY = scroll.getScrollY(); captureSettingsDraft(); aboutOpen = true; render();
-        }));
+        settingsUrl = url; settingsUser = user; settingsPass = pass; settingsPath = path;
+        settingsLock = lock; settingsClip = clip; settingsClearPass = clearPass;
 
+        final String finalBasePath = basePath;
+        Runnable updateDirty = () -> {
+            boolean generalDirty = !lock.getText().toString().trim().equals(baseLock)
+                    || !clip.getText().toString().trim().equals(baseClip);
+            boolean syncDirty = !url.getText().toString().equals(baseUrl)
+                    || !user.getText().toString().equals(baseUser)
+                    || !path.getText().toString().equals(finalBasePath)
+                    || pass.getText().length() > 0
+                    || clearPass.isChecked();
+            boolean secDirty = next.getText().length() > 0 || confirm.getText().length() > 0;
+            tabButtons[SETTINGS_TAB_GENERAL].setText(tabLabel(tabNames[SETTINGS_TAB_GENERAL], generalDirty));
+            tabButtons[SETTINGS_TAB_SYNC].setText(tabLabel(tabNames[SETTINGS_TAB_SYNC], syncDirty));
+            tabButtons[SETTINGS_TAB_SECURITY].setText(tabLabel(tabNames[SETTINGS_TAB_SECURITY], secDirty));
+        };
+        onTextChanged(lock, updateDirty);
+        onTextChanged(clip, updateDirty);
+        onTextChanged(url, updateDirty);
+        onTextChanged(user, updateDirty);
+        onTextChanged(path, updateDirty);
+        onTextChanged(pass, () -> {
+            if (pass.getText().length() > 0 && clearPass.isChecked()) clearPass.setChecked(false);
+            updateDirty.run();
+        });
+        clearPass.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            if (isChecked && pass.getText().length() > 0) pass.setText("");
+            updateDirty.run();
+        });
+        onTextChanged(next, updateDirty);
+        onTextChanged(confirm, updateDirty);
+
+        applyTabHolder[0] = () -> {
+            for (int i = 0; i < 3; i++) {
+                boolean active = i == settingsTab;
+                panes[i].setVisibility(active ? View.VISIBLE : View.GONE);
+                tabButtons[i].setBackground(UiStyle.rounded(active ? style.surface : Color.TRANSPARENT, this, 8));
+                tabButtons[i].setTextColor(active ? style.text : style.muted);
+                tabButtons[i].setTypeface(null, active ? Typeface.BOLD : Typeface.NORMAL);
+            }
+        };
+        applyTabHolder[0].run();
+        updateDirty.run();
+
+        View footLine = new View(this); footLine.setBackgroundColor(style.line);
+        root.addView(footLine, new LinearLayout.LayoutParams(-1, dp(1)));
         gap(root, 10);
         add(root, primaryButton("保存设置", () -> saveSettings(url, user, pass, path, lock, clip, clearPass, null)));
     }
@@ -1166,7 +1381,8 @@ public final class MainActivity extends FragmentActivity {
             JSONObject settings = new JSONObject(store.settings().toString());
             if (!settings.optString("webdav_url").equals(newUrl) || !settings.optString("webdav_user").equals(newUser) || !settings.optString("webdav_path").equals(newPath)) settings.put("webdav_etag", "");
             settings.put("webdav_url", newUrl).put("webdav_user", newUser).put("webdav_path", newPath.isEmpty() ? "/authenticator/vault.enc" : newPath)
-                    .put("autolock_seconds", Long.parseLong(lockValue)).put("clipboard_clear_seconds", Long.parseLong(clipValue));
+                    .put("autolock_seconds", parseNonNegativeSeconds(lockValue, "自动锁定"))
+                    .put("clipboard_clear_seconds", parseNonNegativeSeconds(clipValue, "清空剪贴板"));
             if (clearPassword) settings.put("webdav_password", "");
             else if (!newPass.isEmpty()) settings.put("webdav_password", newPass);
             store.updateSettings(settings);
