@@ -111,7 +111,8 @@ fn is_valid_release_url(raw: &str) -> bool {
         .map(|u| {
             u.scheme() == "https"
                 && u.host_str() == Some("github.com")
-                && u.path().starts_with("/Xunzi229/open-authenticator/releases/tag/")
+                && u.path()
+                    .starts_with("/Xunzi229/open-authenticator/releases/tag/")
         })
         .unwrap_or(false)
 }
@@ -121,7 +122,8 @@ fn is_valid_download_url(raw: &str) -> bool {
         .map(|u| {
             u.scheme() == "https"
                 && u.host_str() == Some("github.com")
-                && u.path().starts_with("/Xunzi229/open-authenticator/releases/download/")
+                && u.path()
+                    .starts_with("/Xunzi229/open-authenticator/releases/download/")
         })
         .unwrap_or(false)
 }
@@ -271,10 +273,16 @@ mod tests {
         }"#;
         let win = parse_release_json("1.0.10", sample, "windows", "x86_64").unwrap();
         assert_eq!(win["newer"], true);
-        assert_eq!(win["asset_name"], "Authenticator_1.0.11_windows_x64-setup.exe");
+        assert_eq!(
+            win["asset_name"],
+            "Authenticator_1.0.11_windows_x64-setup.exe"
+        );
         let mac = parse_release_json("1.0.10", sample, "macos", "aarch64").unwrap();
         assert_eq!(mac["asset_name"], "Authenticator_1.0.11_darwin_aarch64.dmg");
         let linux = parse_release_json("1.0.10", sample, "linux", "x86_64").unwrap();
-        assert_eq!(linux["asset_name"], "Authenticator_1.0.11_linux_amd64.AppImage");
+        assert_eq!(
+            linux["asset_name"],
+            "Authenticator_1.0.11_linux_amd64.AppImage"
+        );
     }
 }
