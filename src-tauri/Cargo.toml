@@ -1,6 +1,6 @@
 [package]
 name = "authenticator"
-version = "1.0.10"
+version = "1.0.11-1"
 description = "Encrypted cross-platform TOTP authenticator"
 authors = ["local"]
 edition = "2021"
