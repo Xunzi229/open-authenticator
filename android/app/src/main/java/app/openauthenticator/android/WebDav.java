@@ -4,14 +4,24 @@ import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
-import java.net.HttpURLConnection;
 import java.net.URI;
-import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Base64;
+import java.util.concurrent.TimeUnit;
 
 final class WebDav {
+    private static final okhttp3.OkHttpClient CLIENT = new okhttp3.OkHttpClient.Builder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .connectTimeout(25, TimeUnit.SECONDS)
+            .readTimeout(25, TimeUnit.SECONDS)
+            .writeTimeout(25, TimeUnit.SECONDS)
+            .callTimeout(25, TimeUnit.SECONDS)
+            .build();
+    private static final okhttp3.MediaType OCTET_STREAM = okhttp3.MediaType.parse("application/octet-stream");
+    private static final okhttp3.RequestBody EMPTY_BODY = okhttp3.RequestBody.create(new byte[0], null);
+
     static final class Download {
         final byte[] bytes; final String etag;
         Download(byte[] bytes, String etag) { this.bytes = bytes; this.etag = etag; }
@@ -31,13 +41,12 @@ final class WebDav {
         return result;
     }
 
-    private static HttpURLConnection request(URI uri, String method, String user, String pass) throws Exception {
-        HttpURLConnection connection = (HttpURLConnection) new URL(uri.toString()).openConnection();
-        connection.setInstanceFollowRedirects(false);
-        connection.setConnectTimeout(25000); connection.setReadTimeout(25000);
-        connection.setRequestMethod(method);
-        if (!user.isEmpty()) connection.setRequestProperty("Authorization", "Basic " + Base64.getEncoder().encodeToString((user + ":" + pass).getBytes(StandardCharsets.UTF_8)));
-        return connection;
+    private static okhttp3.Request.Builder requestBuilder(URI uri, String user, String pass) {
+        okhttp3.Request.Builder builder = new okhttp3.Request.Builder().url(uri.toString());
+        if (!user.isEmpty()) {
+            builder.header("Authorization", "Basic " + Base64.getEncoder().encodeToString((user + ":" + pass).getBytes(StandardCharsets.UTF_8)));
+        }
+        return builder;
     }
 
     private static byte[] readLimited(InputStream input) throws Exception {
@@ -56,8 +65,8 @@ final class WebDav {
         StringBuilder hex = new StringBuilder("sha256:"); for (byte b : digest) hex.append(String.format("%02x", b & 255)); return hex.toString();
     }
 
-    private static String strongEtag(HttpURLConnection connection) {
-        String value = connection.getHeaderField("ETag");
+    private static String strongEtag(okhttp3.Response response) {
+        String value = response.header("ETag");
         return value == null || value.trim().isEmpty() || value.trim().startsWith("W/") ? null : value.trim();
     }
 
@@ -68,20 +77,23 @@ final class WebDav {
     }
 
     private static Download getOptional(URI uri, String user, String pass) throws Exception {
-        HttpURLConnection c = request(uri, "GET", user, pass);
-        try {
-            int status = c.getResponseCode(); if (status == 404) return null;
+        try (okhttp3.Response response = CLIENT.newCall(requestBuilder(uri, user, pass).get().build()).execute()) {
+            int status = response.code();
+            if (status == 404) return null;
             if (status != 200) throw failure("下载", status);
-            if (c.getContentLengthLong() > VaultCodec.LIMIT) throw new IllegalArgumentException("远程保险库超过 16 MiB");
-            String etag = strongEtag(c); byte[] blob = readLimited(c.getInputStream());
+            okhttp3.ResponseBody body = response.body();
+            if (body == null) throw new IllegalArgumentException("远程文件是空的");
+            if (body.contentLength() > VaultCodec.LIMIT) throw new IllegalArgumentException("远程保险库超过 16 MiB");
+            byte[] blob = readLimited(body.byteStream());
             if (blob.length == 0) throw new IllegalArgumentException("远程文件是空的");
+            String etag = strongEtag(response);
             return new Download(blob, etag == null ? hash(blob) : etag);
-        } finally { c.disconnect(); }
+        }
     }
 
     private static IllegalStateException failure(String op, int code) {
         if (code == 401) return new IllegalStateException("WebDAV " + op + "认证失败");
-        if (code == 412) return new IllegalStateException("远程文件已被其他设备修改，请先拉取");
+        if (code == 412) return new IllegalStateException("远程文件已被其他设备修改，请先合并或拉取");
         return new IllegalStateException("WebDAV " + op + "失败 (" + code + ")");
     }
 
@@ -91,12 +103,12 @@ final class WebDav {
         for (int i = 0; i < parts.length - 1; i++) {
             if (parts[i].isEmpty() || parts[i].equals(".") || parts[i].equals("..")) throw new IllegalArgumentException("WebDAV 路径无效");
             relative += parts[i] + "/";
-            okhttp3.Request.Builder builder = new okhttp3.Request.Builder().url(target(base, relative).toString());
-            if (!user.isEmpty()) builder.header("Authorization", "Basic " + Base64.getEncoder().encodeToString((user + ":" + pass).getBytes(StandardCharsets.UTF_8)));
-            okhttp3.RequestBody empty = okhttp3.RequestBody.create(new byte[0], null);
-            okhttp3.OkHttpClient client = new okhttp3.OkHttpClient.Builder().followRedirects(false).callTimeout(25, java.util.concurrent.TimeUnit.SECONDS).build();
-            try (okhttp3.Response response = client.newCall(builder.method("MKCOL", empty).build()).execute()) {
-                int status = response.code(); if (status != 200 && status != 201 && status != 204 && status != 405) throw failure("创建目录", status);
+            okhttp3.Request request = requestBuilder(target(base, relative), user, pass)
+                    .method("MKCOL", EMPTY_BODY)
+                    .build();
+            try (okhttp3.Response response = CLIENT.newCall(request).execute()) {
+                int status = response.code();
+                if (status != 200 && status != 201 && status != 204 && status != 405) throw failure("创建目录", status);
             }
         }
     }
@@ -112,23 +124,25 @@ final class WebDav {
         if (expected.isEmpty()) {
             if (current != null) {
                 if (java.util.Arrays.equals(current.bytes, data)) return current.etag;
-                throw new IllegalStateException("远程保险库已存在，请先拉取确认内容");
+                throw new IllegalStateException("远程保险库已存在，请先合并或拉取确认内容");
             }
             ifNone = true;
         } else if (expected.startsWith("sha256:")) {
-            if (current == null || !hash(current.bytes).equals(expected)) throw new IllegalStateException("远程文件已变化，请先拉取");
+            if (current == null || !hash(current.bytes).equals(expected)) throw new IllegalStateException("远程文件已变化，请先合并或拉取");
             if (!current.etag.startsWith("sha256:")) ifMatch = current.etag;
         } else ifMatch = expected;
-        HttpURLConnection c = request(uri, "PUT", user, pass);
-        try {
-            c.setDoOutput(true); c.setRequestProperty("Content-Type", "application/octet-stream");
-            if (ifNone) c.setRequestProperty("If-None-Match", "*");
-            if (ifMatch != null) c.setRequestProperty("If-Match", ifMatch);
-            try (java.io.OutputStream out = c.getOutputStream()) { out.write(data); }
-            int status = c.getResponseCode();
+
+        okhttp3.Request.Builder putBuilder = requestBuilder(uri, user, pass)
+                .put(okhttp3.RequestBody.create(data, OCTET_STREAM));
+        if (ifNone) putBuilder.header("If-None-Match", "*");
+        if (ifMatch != null) putBuilder.header("If-Match", ifMatch);
+
+        try (okhttp3.Response response = CLIENT.newCall(putBuilder.build()).execute()) {
+            int status = response.code();
             if (status != 200 && status != 201 && status != 204 && status != 207) throw failure("上传", status);
-            String etag = strongEtag(c); if (etag != null) return etag;
-        } finally { c.disconnect(); }
+            String etag = strongEtag(response);
+            if (etag != null) return etag;
+        }
         Download uploaded = getOptional(uri, user, pass);
         if (uploaded == null || !java.util.Arrays.equals(uploaded.bytes, data)) throw new IllegalStateException("上传后远程校验失败");
         return uploaded.etag;

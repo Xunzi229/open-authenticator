@@ -20,6 +20,14 @@ pub const MAX_CLIPBOARD_SECONDS: u64 = 24 * 60 * 60;
 const MAX_TEXT_FIELD: usize = 4096;
 const MAX_SECRET_FIELD: usize = 1024;
 const PAYLOAD_VERSION: u32 = 1;
+const MAX_BACKUPS: usize = 20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MergeSummary {
+    pub added: usize,
+    pub updated: usize,
+    pub total: usize,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Account {
@@ -157,7 +165,9 @@ impl Vault {
         if let Some(mut password) = self.password.take() {
             password.zeroize();
         }
-        self.payload = None;
+        if let Some(mut payload) = self.payload.take() {
+            zeroize_payload(&mut payload);
+        }
         self.last_active = None;
     }
 
@@ -191,8 +201,10 @@ impl Vault {
         Ok(())
     }
 
-    pub fn check_timeout(&mut self) {
+    pub fn check_timeout(&mut self) -> bool {
+        let was_unlocked = self.unlocked();
         let _ = self.need();
+        was_unlocked && !self.unlocked()
     }
 
     pub fn setup(&mut self, password: &str, confirm: &str) -> Result<(), String> {
@@ -292,7 +304,12 @@ impl Vault {
         Ok(())
     }
 
-    pub fn change_password(&mut self, old: &str, new: &str, confirm: &str) -> Result<(), String> {
+    pub fn validate_password_change(
+        &mut self,
+        old: &str,
+        new: &str,
+        confirm: &str,
+    ) -> Result<(), String> {
         self.need()?;
         if self.password.as_deref() != Some(old) {
             return Err("当前密码错误".into());
@@ -303,6 +320,11 @@ impl Vault {
         if new.chars().count() < MIN_PASSWORD {
             return Err("密码至少 8 位".into());
         }
+        Ok(())
+    }
+
+    pub fn change_password(&mut self, old: &str, new: &str, confirm: &str) -> Result<(), String> {
+        self.validate_password_change(old, new, confirm)?;
         let payload = self.payload.as_ref().ok_or("已锁定")?.clone();
         self.write_payload(&payload, new)?;
         if let Some(mut password) = self.password.replace(new.to_string()) {
@@ -459,6 +481,29 @@ impl Vault {
         Ok(())
     }
 
+    pub fn merge_bytes(
+        &mut self,
+        blob: &[u8],
+        remote_password: &str,
+        etag: &str,
+    ) -> Result<MergeSummary, String> {
+        let mut merged = self.need()?.clone();
+        if blob.len() as u64 > MAX_VAULT_BYTES {
+            return Err("远程保险库过大".into());
+        }
+        let mut plain =
+            crypto::decrypt(blob, remote_password).map_err(|_| "远程文件无法用提供的主密码解密")?;
+        let remote = serde_json::from_slice(&plain).map_err(|_| "远程保险库损坏");
+        plain.zeroize();
+        let remote: Payload = remote?;
+        validate_payload(&remote).map_err(|_| "远程保险库损坏")?;
+        let summary = merge_account_lists(&mut merged.accounts, remote.accounts)?;
+        merged.settings.webdav_etag = etag.to_string();
+        self.backup()?;
+        self.commit_payload(merged)?;
+        Ok(summary)
+    }
+
     pub fn set_webdav_etag(&mut self, etag: String) -> Result<(), String> {
         let mut payload = self.need()?.clone();
         payload.settings.webdav_etag = etag;
@@ -481,6 +526,7 @@ impl Vault {
         let target = dir.join(format!("vault-{}-{}.enc", now(), hex::encode(random)));
         fs::copy(&self.path, &target).map_err(|e| e.to_string())?;
         secure_file(&target)?;
+        prune_backups(&dir, MAX_BACKUPS);
         Ok(())
     }
 
@@ -506,6 +552,115 @@ impl Vault {
         self.fail = 0;
         Ok(())
     }
+}
+
+fn parse_backup_timestamp(name: &str) -> u64 {
+    let rest = match name.strip_prefix("vault-") {
+        Some(rest) => rest,
+        None => return 0,
+    };
+    let end = rest.find(['-', '.']).unwrap_or(rest.len());
+    rest[..end].parse::<u64>().unwrap_or(0)
+}
+
+fn prune_backups(dir: &Path, keep: usize) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut files = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("vault-") || !name.ends_with(".enc") {
+            continue;
+        }
+        let ts = parse_backup_timestamp(name);
+        let modified = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        files.push((ts, modified, name.to_string(), path));
+    }
+    if files.len() <= keep {
+        return;
+    }
+    files.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+    });
+    for (_, _, _, path) in files.into_iter().skip(keep) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn earliest_nonzero(a: u64, b: u64) -> u64 {
+    match (a, b) {
+        (0, x) | (x, 0) => x,
+        (x, y) => x.min(y),
+    }
+}
+
+fn merge_account_lists(
+    local: &mut Vec<Account>,
+    remote: Vec<Account>,
+) -> Result<MergeSummary, String> {
+    let mut added = 0usize;
+    let mut updated = 0usize;
+    for r in remote {
+        let matched = local.iter().position(|a| a.id == r.id).or_else(|| {
+            let key = import_dup_key(&r);
+            local.iter().position(|a| import_dup_key(a) == key)
+        });
+        if let Some(idx) = matched {
+            if r.updated > local[idx].updated {
+                let keep_id = local[idx].id.clone();
+                let keep_created = earliest_nonzero(local[idx].created, r.created);
+                let mut next = r;
+                next.id = keep_id;
+                next.created = keep_created;
+                local[idx] = next;
+                updated += 1;
+            }
+        } else {
+            local.push(r);
+            added += 1;
+        }
+    }
+    if local.len() > MAX_IMPORT_ACCOUNTS {
+        return Err("账号数量已达到上限".into());
+    }
+    Ok(MergeSummary {
+        added,
+        updated,
+        total: local.len(),
+    })
+}
+
+fn zeroize_payload(payload: &mut Payload) {
+    for account in &mut payload.accounts {
+        account.id.zeroize();
+        account.issuer.zeroize();
+        account.name.zeroize();
+        account.email.zeroize();
+        account.notes.zeroize();
+        account.secret.zeroize();
+        account.algorithm.zeroize();
+    }
+    payload.accounts.clear();
+    payload.settings.webdav_url.zeroize();
+    payload.settings.webdav_user.zeroize();
+    payload.settings.webdav_password.zeroize();
+    payload.settings.webdav_path.zeroize();
+    payload.settings.webdav_etag.zeroize();
 }
 
 impl Drop for Vault {
@@ -939,5 +1094,189 @@ mod tests {
         assert_eq!(a.issuer, "OpenAI");
         assert_eq!(a.name, "user@example.com");
         assert_eq!(a.email, "user@example.com");
+    }
+
+    #[test]
+    fn validate_password_change_checks_old_confirm_and_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = Vault::new(dir.path().join("vault.enc"));
+        vault.setup("correct horse", "correct horse").unwrap();
+
+        assert!(vault
+            .validate_password_change("wrong pass", "new password", "new password")
+            .is_err());
+        assert!(vault
+            .validate_password_change("correct horse", "new password", "other password")
+            .is_err());
+        assert!(vault
+            .validate_password_change("correct horse", "short", "short")
+            .is_err());
+        assert!(vault
+            .validate_password_change("correct horse", "new password", "new password")
+            .is_ok());
+    }
+
+    #[test]
+    fn zeroize_payload_clears_secrets_and_webdav_password() {
+        let mut payload = Payload {
+            version: PAYLOAD_VERSION,
+            accounts: vec![account("JBSWY3DPEHPK3PXP")],
+            settings: Settings {
+                webdav_url: "https://dav.example.com".into(),
+                webdav_user: "alice".into(),
+                webdav_password: "secret-dav-password".into(),
+                ..Settings::default()
+            },
+        };
+        zeroize_payload(&mut payload);
+        assert!(payload.accounts.is_empty());
+        assert!(payload.settings.webdav_password.is_empty());
+        assert!(payload.settings.webdav_user.is_empty());
+    }
+
+    #[test]
+    fn backup_prunes_oldest_files_beyond_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        for ts in 1..=25u64 {
+            let p = dir.path().join(format!("vault-{ts:04}-00000000.enc"));
+            fs::write(p, b"enc").unwrap();
+        }
+        fs::write(dir.path().join("keep.txt"), b"keep").unwrap();
+
+        prune_backups(dir.path(), 20);
+
+        let mut remaining: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        remaining.sort();
+        assert!(remaining.contains(&"keep.txt".to_string()));
+        let enc_files: Vec<&String> = remaining.iter().filter(|n| n.ends_with(".enc")).collect();
+        assert_eq!(enc_files.len(), 20);
+        assert_eq!(enc_files[0], "vault-0006-00000000.enc");
+        assert_eq!(enc_files[19], "vault-0025-00000000.enc");
+    }
+
+    #[test]
+    fn merge_bytes_combines_distinct_accounts_and_picks_newer_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut remote_vault = Vault::new(dir.path().join("remote.enc"));
+        remote_vault.setup("remote pass", "remote pass").unwrap();
+        let mut shared_newer_remote = account("JBSWY3DPEHPK3PXP");
+        shared_newer_remote.id = "shared-1".into();
+        shared_newer_remote.issuer = "GitHub".into();
+        shared_newer_remote.name = "remote-newer".into();
+        shared_newer_remote.created = 100;
+        shared_newer_remote.updated = 200;
+        let mut shared_older_remote = account("KRSXG5CTMVRXEZLU");
+        shared_older_remote.id = "shared-2".into();
+        shared_older_remote.issuer = "Google".into();
+        shared_older_remote.name = "remote-older".into();
+        shared_older_remote.created = 100;
+        shared_older_remote.updated = 120;
+        let mut remote_only = account("MFRGGZDFMZTWQ2LK");
+        remote_only.id = "remote-only".into();
+        remote_only.issuer = "Cloudflare".into();
+        remote_only.name = "cf-user".into();
+        remote_only.created = 150;
+        remote_only.updated = 150;
+        let mut dedup_by_key = account("NB2W45DFOIZA====");
+        dedup_by_key.id = "different-id-same-key".into();
+        dedup_by_key.issuer = "AWS".into();
+        dedup_by_key.name = "aws-old".into();
+        dedup_by_key.created = 90;
+        dedup_by_key.updated = 90;
+
+        let remote_payload = Payload {
+            version: PAYLOAD_VERSION,
+            accounts: vec![
+                shared_newer_remote,
+                shared_older_remote,
+                remote_only,
+                dedup_by_key,
+            ],
+            settings: Settings {
+                webdav_url: "https://other.example.com".into(),
+                autolock_seconds: 999,
+                ..Settings::default()
+            },
+        };
+        let remote_blob =
+            crypto::encrypt(&serde_json::to_vec(&remote_payload).unwrap(), "remote pass").unwrap();
+
+        let mut local_vault = Vault::new(dir.path().join("local.enc"));
+        local_vault.setup("local pass", "local pass").unwrap();
+        let mut local_settings = local_vault.settings().unwrap();
+        local_settings.webdav_url = "https://dav.example.com".into();
+        local_settings.autolock_seconds = 60;
+        local_vault.update_settings(local_settings, true).unwrap();
+
+        let mut local_shared_1 = account("JBSWY3DPEHPK3PXP");
+        local_shared_1.id = "shared-1".into();
+        local_shared_1.issuer = "GitHub".into();
+        local_shared_1.name = "local-older".into();
+        local_shared_1.created = 80;
+        local_shared_1.updated = 150;
+        let mut local_shared_2 = account("KRSXG5CTMVRXEZLU");
+        local_shared_2.id = "shared-2".into();
+        local_shared_2.issuer = "Google".into();
+        local_shared_2.name = "local-newer".into();
+        local_shared_2.created = 100;
+        local_shared_2.updated = 300;
+        let mut local_only = account("ONSWG4TFOQ======");
+        local_only.id = "local-only".into();
+        local_only.issuer = "LocalApp".into();
+        local_only.name = "local-user".into();
+        local_only.created = 110;
+        local_only.updated = 110;
+        let mut local_aws = account("NB2W45DFOIZA====");
+        local_aws.id = "local-aws-id".into();
+        local_aws.issuer = "AWS".into();
+        local_aws.name = "aws-local".into();
+        local_aws.created = 120;
+        local_aws.updated = 200;
+
+        let mut p = local_vault.payload.clone().unwrap();
+        p.accounts = vec![local_shared_1, local_shared_2, local_only, local_aws];
+        local_vault.commit_payload(p).unwrap();
+
+        let summary = local_vault
+            .merge_bytes(&remote_blob, "remote pass", "\"etag-2\"")
+            .unwrap();
+        assert_eq!(
+            summary,
+            MergeSummary {
+                added: 1,
+                updated: 1,
+                total: 5
+            }
+        );
+
+        let merged = local_vault.accounts().unwrap();
+        assert_eq!(merged.len(), 5);
+        assert_eq!(
+            merged.iter().find(|a| a.id == "shared-1").unwrap().name,
+            "remote-newer"
+        );
+        assert_eq!(
+            merged.iter().find(|a| a.id == "shared-1").unwrap().created,
+            80
+        );
+        assert_eq!(
+            merged.iter().find(|a| a.id == "shared-2").unwrap().name,
+            "local-newer"
+        );
+        assert!(merged.iter().any(|a| a.id == "local-only"));
+        assert!(merged.iter().any(|a| a.id == "remote-only"));
+        assert_eq!(
+            merged.iter().find(|a| a.id == "local-aws-id").unwrap().name,
+            "aws-local"
+        );
+        let s = local_vault.settings().unwrap();
+        assert_eq!(s.webdav_url, "https://dav.example.com");
+        assert_eq!(s.autolock_seconds, 60);
+        assert_eq!(s.webdav_etag, "\"etag-2\"");
+        assert!(local_vault.verify_password("local pass").is_ok());
     }
 }

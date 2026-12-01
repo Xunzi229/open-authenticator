@@ -57,6 +57,30 @@ jobs:
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
       - run: npx tauri build --debug --no-bundle
 
+  android-test:
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Install Android SDK 35
+        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+
+      - name: Test and build Android (debug & R8 release)
+        working-directory: android
+        run: bash gradlew :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease --stacktrace
+
   android-debug:
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest

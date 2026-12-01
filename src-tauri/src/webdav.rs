@@ -17,7 +17,7 @@ fn fail(op: &str, status: StatusCode) -> String {
     if status == StatusCode::UNAUTHORIZED {
         format!("{op}认证失败，请检查用户名和应用密码")
     } else if status == StatusCode::PRECONDITION_FAILED {
-        "远程保险库已被其他设备修改，请先拉取并确认内容".into()
+        "远程保险库已被其他设备修改，请先合并或拉取云端内容".into()
     } else {
         format!("{op}失败 ({status})")
     }
@@ -180,7 +180,7 @@ pub fn put(
             let current = get_optional(&client, &dest, user, pass)?
                 .ok_or_else(|| "远程保险库已被删除，请先拉取确认状态".to_string())?;
             if content_validator(&current.bytes) != expected {
-                return Err("远程保险库已被其他设备修改，请先拉取并确认内容".into());
+                return Err("远程保险库已被其他设备修改，请先合并或拉取云端内容".into());
             }
             if !current.etag.starts_with("sha256:") {
                 request = request.header(IF_MATCH, current.etag);
@@ -194,7 +194,7 @@ pub fn put(
                 if current.bytes == data {
                     return Ok(current.etag);
                 }
-                return Err("远程保险库已存在，请先拉取并确认内容".into());
+                return Err("远程保险库已存在，请先合并或拉取云端内容".into());
             }
             request = request.header(IF_NONE_MATCH, "*");
         }

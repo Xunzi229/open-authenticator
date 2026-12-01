@@ -48,7 +48,10 @@ pub fn enabled() -> bool {
             remember(false);
             false
         }
-        Err(_) => false,
+        Err(_) => {
+            remember(false);
+            false
+        }
     }
 }
 

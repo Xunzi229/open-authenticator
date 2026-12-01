@@ -5,9 +5,16 @@ const SERVICE: &str = "app.local.authenticator";
 const USER: &str = "master";
 
 static CACHE: Mutex<Option<Zeroizing<String>>> = Mutex::new(None);
+static KNOWN: Mutex<Option<bool>> = Mutex::new(None);
 
 fn entry() -> Result<keyring::Entry, String> {
     keyring::Entry::new(SERVICE, USER).map_err(|e| e.to_string())
+}
+
+fn remember(on: bool) {
+    if let Ok(mut slot) = KNOWN.lock() {
+        *slot = Some(on);
+    }
 }
 
 fn cache_set(password: &str) {
@@ -24,7 +31,7 @@ fn cache_get() -> Option<String> {
         .map(|password| password.to_string())
 }
 
-fn cache_clear() {
+pub fn clear_cache() {
     if let Ok(mut slot) = CACHE.lock() {
         *slot = None;
     }
@@ -34,12 +41,22 @@ pub fn enabled() -> bool {
     if cache_get().is_some() {
         return true;
     }
+    if let Ok(slot) = KNOWN.lock() {
+        if let Some(on) = *slot {
+            return on;
+        }
+    }
     match stored_password() {
         Ok(Some(mut password)) => {
             password.zeroize();
+            remember(true);
             true
         }
-        _ => false,
+        Ok(None) => {
+            remember(false);
+            false
+        }
+        Err(_) => false,
     }
 }
 
@@ -48,6 +65,7 @@ pub fn store(password: &str) -> Result<(), String> {
         .set_password(password)
         .map_err(|e| format!("无法保存指纹凭据：{e}"))?;
     cache_set(password);
+    remember(true);
     Ok(())
 }
 
@@ -72,9 +90,12 @@ pub fn stored_password() -> Result<Option<String>, String> {
 }
 
 pub fn clear() -> Result<(), String> {
-    cache_clear();
+    clear_cache();
     match entry()?.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Ok(()) | Err(keyring::Error::NoEntry) => {
+            remember(false);
+            Ok(())
+        }
         Err(error) => Err(error.to_string()),
     }
 }

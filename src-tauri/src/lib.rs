@@ -21,7 +21,7 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Manager, State, WebviewWindow};
 use vault::{Account, AccountEdit, Vault, MIN_PASSWORD};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 static QUITTING: AtomicBool = AtomicBool::new(false);
 
@@ -125,7 +125,9 @@ fn ok(extra: Value) -> Result<Value, String> {
 #[tauri::command]
 fn status(state: State<AppState>) -> Result<Value, String> {
     let mut v = state.vault.lock().map_err(|e| e.to_string())?;
-    v.check_timeout();
+    if v.check_timeout() {
+        bio::clear_cache();
+    }
     ok(json!({
         "exists": v.exists(),
         "unlocked": v.unlocked(),
@@ -140,11 +142,9 @@ fn status(state: State<AppState>) -> Result<Value, String> {
 fn setup(state: State<AppState>, password: String, confirm: String) -> Result<Value, String> {
     let password = Zeroizing::new(password);
     let confirm = Zeroizing::new(confirm);
-    state
-        .vault
-        .lock()
-        .map_err(|e| e.to_string())?
-        .setup(&password, &confirm)?;
+    let mut vault = state.vault.lock().map_err(|e| e.to_string())?;
+    vault.setup(&password, &confirm)?;
+    sync_autolock(&mut vault);
     ok(json!({}))
 }
 
@@ -160,6 +160,7 @@ fn unlock(state: State<AppState>, password: String) -> Result<Value, String> {
 #[tauri::command]
 fn lock(state: State<AppState>) -> Result<Value, String> {
     state.vault.lock().map_err(|e| e.to_string())?.lock();
+    bio::clear_cache();
     ok(json!({}))
 }
 
@@ -395,8 +396,16 @@ fn export_data(
 }
 
 #[tauri::command]
-fn account_qr(state: State<AppState>, id: String) -> Result<Value, String> {
+fn account_qr(
+    window: WebviewWindow,
+    state: State<AppState>,
+    id: String,
+    password: String,
+    biometric: bool,
+) -> Result<Value, String> {
+    let pw = resolve_password(&window, password, biometric, "验证身份以查看账号二维码")?;
     let mut v = state.vault.lock().map_err(|e| e.to_string())?;
+    v.verify_password(&pw)?;
     let acc = v.get(&id)?;
     let q = to_qr(&acc);
     let uri = qr::otpauth_uri(&q);
@@ -462,11 +471,16 @@ fn change_password(
     let old = Zeroizing::new(old);
     let new_password = Zeroizing::new(new_password);
     let confirm = Zeroizing::new(confirm);
+    state
+        .vault
+        .lock()
+        .map_err(|e| e.to_string())?
+        .validate_password_change(&old, &new_password, &confirm)?;
     #[cfg(any(windows, target_os = "macos"))]
-    let mut old_bio = bio::stored_password()?;
+    let old_bio = bio::stored_password()?.map(Zeroizing::new);
     #[cfg(not(any(windows, target_os = "macos")))]
-    let mut old_bio: Option<String> = None;
-    let mut old_open = passwordless::stored_password()?;
+    let old_bio: Option<Zeroizing<String>> = None;
+    let old_open = passwordless::stored_password()?.map(Zeroizing::new);
     if old_bio.is_some() {
         bio::store(&new_password)?;
     }
@@ -492,19 +506,7 @@ fn change_password(
             passwordless::store(password)
                 .map_err(|rollback| format!("{error}；恢复免密凭据失败：{rollback}"))?;
         }
-        if let Some(password) = old_bio.as_mut() {
-            password.zeroize();
-        }
-        if let Some(password) = old_open.as_mut() {
-            password.zeroize();
-        }
         return Err(error);
-    }
-    if let Some(password) = old_bio.as_mut() {
-        password.zeroize();
-    }
-    if let Some(password) = old_open.as_mut() {
-        password.zeroize();
     }
     ok(json!({}))
 }
@@ -586,6 +588,50 @@ async fn webdav_upload(state: State<'_, AppState>) -> Result<Value, String> {
 
 #[tauri::command]
 async fn webdav_download(state: State<'_, AppState>, password: String) -> Result<Value, String> {
+    let (s, pw, password_changed) = {
+        let mut v = state.vault.lock().map_err(|e| e.to_string())?;
+        let s = v.settings()?;
+        let current_pw = v.password();
+        let pw = if password.is_empty() {
+            current_pw.clone().ok_or_else(|| "请先解锁".to_string())?
+        } else {
+            Zeroizing::new(password)
+        };
+        let password_changed = current_pw
+            .as_deref()
+            .map(|old| old.as_str() != pw.as_str())
+            .unwrap_or(true);
+        (s, pw, password_changed)
+    };
+    let download = tauri::async_runtime::spawn_blocking(move || {
+        webdav::get(
+            &s.webdav_url,
+            &s.webdav_path,
+            &s.webdav_user,
+            &s.webdav_password,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    state
+        .vault
+        .lock()
+        .map_err(|e| e.to_string())?
+        .replace_bytes(&download.bytes, &pw, &download.etag)?;
+    if password_changed {
+        if passwordless::enabled() {
+            passwordless::store(&pw)?;
+        }
+        #[cfg(any(windows, target_os = "macos"))]
+        if bio::enabled() {
+            bio::store(&pw)?;
+        }
+    }
+    ok(json!({}))
+}
+
+#[tauri::command]
+async fn webdav_merge(state: State<'_, AppState>, password: String) -> Result<Value, String> {
     let (s, pw) = {
         let mut v = state.vault.lock().map_err(|e| e.to_string())?;
         let s = v.settings()?;
@@ -606,15 +652,16 @@ async fn webdav_download(state: State<'_, AppState>, password: String) -> Result
     })
     .await
     .map_err(|e| e.to_string())??;
-    state
-        .vault
-        .lock()
-        .map_err(|e| e.to_string())?
-        .replace_bytes(&download.bytes, &pw, &download.etag)?;
-    if passwordless::enabled() {
-        passwordless::store(&pw)?;
-    }
-    ok(json!({}))
+    let summary = state.vault.lock().map_err(|e| e.to_string())?.merge_bytes(
+        &download.bytes,
+        &pw,
+        &download.etag,
+    )?;
+    ok(json!({
+        "added": summary.added,
+        "updated": summary.updated,
+        "total": summary.total
+    }))
 }
 
 #[tauri::command]
@@ -712,8 +759,9 @@ pub fn run() {
                 while !QUITTING.load(Ordering::Relaxed) {
                     std::thread::sleep(std::time::Duration::from_secs(1));
                     if let Ok(mut vault) = handle.state::<AppState>().vault.lock() {
-                        vault.set_autolock_suspended(passwordless::enabled());
-                        vault.check_timeout();
+                        if vault.unlocked() && vault.check_timeout() {
+                            bio::clear_cache();
+                        }
                     }
                 }
             });
@@ -750,6 +798,7 @@ pub fn run() {
             change_password,
             webdav_upload,
             webdav_download,
+            webdav_merge,
             save_text,
             bio_status,
             bio_enable,

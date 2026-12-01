@@ -83,7 +83,7 @@ public final class MainActivity extends FragmentActivity {
     private boolean updateChecking;
     private String updateMessage = "";
     private UpdateChecker.Result updateResult;
-    private boolean updateUseMirror = true;
+    private boolean updateUseMirror = false;
     private String updateMirrorPrefix = UpdateChecker.DEFAULT_MIRROR;
     private final List<String> customMirrors = new ArrayList<>();
     private boolean autoUpdateChecked;
@@ -91,6 +91,8 @@ public final class MainActivity extends FragmentActivity {
     private EditText settingsUrl, settingsUser, settingsPass, settingsPath, settingsLock, settingsClip;
     private CheckBox settingsClearPass;
     private String query = "";
+
+    private enum SyncAction { NONE, UPLOAD, MERGE, REPLACE }
 
     private static final class SettingsDraft {
         String url, user, pass, path, lock, clip;
@@ -293,7 +295,7 @@ public final class MainActivity extends FragmentActivity {
     }
     private void loadUpdatePrefs() {
         android.content.SharedPreferences prefs = getPreferences(MODE_PRIVATE);
-        updateUseMirror = prefs.getBoolean("update_use_mirror", true);
+        updateUseMirror = prefs.getBoolean("update_use_mirror", false);
         String savedMirror = prefs.getString("update_mirror_prefix", UpdateChecker.DEFAULT_MIRROR);
         try {
             String normalized = UpdateChecker.normalizeMirrorPrefix(savedMirror);
@@ -1280,11 +1282,12 @@ public final class MainActivity extends FragmentActivity {
         LinearLayout syncActionCard = sectionCard(syncPane);
         LinearLayout syncActions = row();
         Button down = button("从云端拉取", () -> dialog()
-                .setTitle("拉取远程保险库？")
-                .setMessage("远程账号将替换本地账号。操作前会保存一份本地加密备份。")
+                .setTitle("从云端同步")
+                .setMessage("建议选择「合并账号」，保留本地新增并同步云端变更；「覆盖本地」会用云端替换本地。操作前都会保留本地加密备份。")
                 .setNegativeButton("取消", null)
-                .setPositiveButton("拉取", (dialog, which) -> saveSettings(url, user, pass, path, lock, clip, clearPass, false)).show());
-        Button up = button("上传到云端", () -> saveSettings(url, user, pass, path, lock, clip, clearPass, true));
+                .setNeutralButton("覆盖本地", (dialog, which) -> saveSettings(url, user, pass, path, lock, clip, clearPass, SyncAction.REPLACE))
+                .setPositiveButton("合并账号", (dialog, which) -> saveSettings(url, user, pass, path, lock, clip, clearPass, SyncAction.MERGE)).show());
+        Button up = button("上传到云端", () -> saveSettings(url, user, pass, path, lock, clip, clearPass, SyncAction.UPLOAD));
         equal(syncActions, down);
         syncActions.addView(new View(this), new LinearLayout.LayoutParams(dp(9), 1));
         equal(syncActions, up); add(syncActionCard, syncActions); gap(syncActionCard, 8);
@@ -1399,7 +1402,7 @@ public final class MainActivity extends FragmentActivity {
         View footLine = new View(this); footLine.setBackgroundColor(style.line);
         root.addView(footLine, new LinearLayout.LayoutParams(-1, dp(1)));
         gap(root, 10);
-        add(root, primaryButton("保存设置", () -> saveSettings(url, user, pass, path, lock, clip, clearPass, null)));
+        add(root, primaryButton("保存设置", () -> saveSettings(url, user, pass, path, lock, clip, clearPass, SyncAction.NONE)));
     }
 
     private void renderAboutPage() {
@@ -1463,7 +1466,7 @@ public final class MainActivity extends FragmentActivity {
 
         divider(updates, 12);
         CheckBox mirrorCheck = new CheckBox(this);
-        mirrorCheck.setText("默认使用 GitHub 镜像下载安装包");
+        mirrorCheck.setText("使用 GitHub 镜像加速下载安装包");
         mirrorCheck.setTextSize(14); mirrorCheck.setTextColor(style.text);
         mirrorCheck.setChecked(updateUseMirror);
         mirrorCheck.setButtonTintList(android.content.res.ColorStateList.valueOf(style.accent));
@@ -1626,10 +1629,11 @@ public final class MainActivity extends FragmentActivity {
         style = new UiStyle(dark); render();
     }
 
-    private void saveSettings(EditText url, EditText user, EditText pass, EditText path, EditText lock, EditText clip, CheckBox clearPass, Boolean upload) {
+    private void saveSettings(EditText url, EditText user, EditText pass, EditText path, EditText lock, EditText clip, CheckBox clearPass, SyncAction action) {
         String newUrl = url.getText().toString().trim(), newUser = user.getText().toString().trim(), newPath = path.getText().toString().trim();
         String newPass = pass.getText().toString(), lockValue = lock.getText().toString(), clipValue = clip.getText().toString();
         boolean clearPassword = clearPass.isChecked();
+        String[] resultMessage = { "设置已保存" };
         run(() -> {
             JSONObject settings = new JSONObject(store.settings().toString());
             if (!settings.optString("webdav_url").equals(newUrl) || !settings.optString("webdav_user").equals(newUser) || !settings.optString("webdav_path").equals(newPath)) settings.put("webdav_etag", "");
@@ -1639,11 +1643,22 @@ public final class MainActivity extends FragmentActivity {
             if (clearPassword) settings.put("webdav_password", "");
             else if (!newPass.isEmpty()) settings.put("webdav_password", newPass);
             store.updateSettings(settings);
-            if (upload != null) {
-                if (upload) { String etag = WebDav.put(settings, store.encryptedBytes()); store.setEtag(etag); }
-                else { WebDav.Download download = WebDav.get(newUrl, settings.optString("webdav_path"), newUser, settings.optString("webdav_password")); store.replaceRemote(download.bytes, download.etag); }
+            if (action == SyncAction.UPLOAD) {
+                String etag = WebDav.put(settings, store.encryptedBytes());
+                store.setEtag(etag);
+                resultMessage[0] = "上传成功";
+            } else if (action == SyncAction.MERGE) {
+                WebDav.Download download = WebDav.get(newUrl, settings.optString("webdav_path"), newUser, settings.optString("webdav_password"));
+                VaultStore.MergeResult merged = store.mergeRemote(download.bytes, download.etag);
+                resultMessage[0] = (merged.added > 0 || merged.updated > 0)
+                        ? "已合并：新增 " + merged.added + " 个、更新 " + merged.updated + " 个（共 " + merged.total + " 个），请上传同步"
+                        : "云端与本地账号一致（共 " + merged.total + " 个）";
+            } else if (action == SyncAction.REPLACE) {
+                WebDav.Download download = WebDav.get(newUrl, settings.optString("webdav_path"), newUser, settings.optString("webdav_password"));
+                store.replaceRemote(download.bytes, download.etag);
+                resultMessage[0] = "拉取成功，已保留本地加密备份";
             }
-        }, () -> { settingsDraft = null; render(); toast(upload == null ? "设置已保存" : upload ? "上传成功" : "拉取成功，已保留本地加密备份"); });
+        }, () -> { settingsDraft = null; render(); toast(resultMessage[0]); });
     }
 
     private void restoreDialog() {

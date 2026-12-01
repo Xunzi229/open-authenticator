@@ -13,6 +13,21 @@ import java.security.SecureRandom;
 import java.util.Arrays;
 
 final class VaultStore {
+    private static final int MAX_BACKUPS = 20;
+    private static final int MAX_ACCOUNTS = 10000;
+
+    static final class MergeResult {
+        final int added;
+        final int updated;
+        final int total;
+
+        MergeResult(int added, int updated, int total) {
+            this.added = added;
+            this.updated = updated;
+            this.total = total;
+        }
+    }
+
     private final File file;
     private final android.content.SharedPreferences deviceUnlock;
     private JSONObject payload;
@@ -125,9 +140,55 @@ final class VaultStore {
         return added;
     }
 
-    private String duplicateKey(JSONObject a) {
+    private static String duplicateKey(JSONObject a) {
         return a.optString("issuer").toLowerCase(java.util.Locale.ROOT) + "\u0000" + a.optString("secret") + "\u0000"
                 + a.optString("algorithm") + "\u0000" + a.optInt("digits") + "\u0000" + a.optLong("period");
+    }
+
+    private static long earliestNonZero(long a, long b) {
+        if (a <= 0) return b;
+        if (b <= 0) return a;
+        return Math.min(a, b);
+    }
+
+    static MergeResult mergeAccountArrays(JSONArray local, JSONArray remote) throws Exception {
+        int added = 0;
+        int updated = 0;
+        for (int i = 0; i < remote.length(); i++) {
+            JSONObject r = remote.getJSONObject(i);
+            String remoteId = r.optString("id");
+            String remoteKey = duplicateKey(r);
+            int matched = -1;
+            for (int j = 0; j < local.length(); j++) {
+                if (local.getJSONObject(j).optString("id").equals(remoteId)) {
+                    matched = j;
+                    break;
+                }
+            }
+            if (matched < 0) {
+                for (int j = 0; j < local.length(); j++) {
+                    if (duplicateKey(local.getJSONObject(j)).equals(remoteKey)) {
+                        matched = j;
+                        break;
+                    }
+                }
+            }
+            if (matched >= 0) {
+                JSONObject existing = local.getJSONObject(matched);
+                if (r.optLong("updated") > existing.optLong("updated")) {
+                    JSONObject next = new JSONObject(r.toString());
+                    next.put("id", existing.optString("id"));
+                    next.put("created", earliestNonZero(existing.optLong("created"), r.optLong("created")));
+                    local.put(matched, next);
+                    updated++;
+                }
+            } else {
+                local.put(new JSONObject(r.toString()));
+                added++;
+            }
+        }
+        if (local.length() > MAX_ACCOUNTS) throw new IllegalArgumentException("账号数量已达到上限");
+        return new MergeResult(added, updated, local.length());
     }
 
     void delete(String id) throws Exception {
@@ -162,6 +223,32 @@ final class VaultStore {
         backup(); save(remote, password); payload = remote; touch();
     }
 
+    MergeResult mergeRemote(byte[] blob, String etag) throws Exception {
+        checkLock();
+        JSONObject remote;
+        try {
+            remote = VaultCodec.decrypt(blob, password);
+        } catch (IllegalArgumentException error) {
+            if ("主密码错误".equals(error.getMessage()))
+                throw new IllegalArgumentException("远程文件无法用当前密码解密");
+            throw error;
+        }
+        JSONObject next = new JSONObject(payload.toString());
+        MergeResult result = mergeAccountArrays(next.getJSONArray("accounts"), remote.getJSONArray("accounts"));
+        JSONObject nextSettings = next.optJSONObject("settings");
+        if (nextSettings == null) {
+            nextSettings = new JSONObject();
+            next.put("settings", nextSettings);
+        }
+        nextSettings.put("webdav_etag", etag);
+        VaultCodec.validate(next);
+        backup();
+        save(next, password);
+        payload = next;
+        touch();
+        return result;
+    }
+
     void restoreFirst(byte[] blob, String masterPassword, String url, String user, String pass, String path, String etag) throws Exception {
         if (exists()) throw new IllegalStateException("本地保险库已存在");
         if (masterPassword == null || masterPassword.isEmpty()) throw new IllegalArgumentException("请输入保险库主密码");
@@ -187,6 +274,40 @@ final class VaultStore {
     private void backup() throws Exception {
         if (!exists()) return;
         File dir = new File(file.getParentFile(), "backups"); if (!dir.exists() && !dir.mkdirs()) throw new IllegalStateException("无法建立备份目录");
-        Files.copy(file.toPath(), new File(dir, "vault-" + System.currentTimeMillis() + ".enc").toPath());
+        byte[] random = new byte[4];
+        new SecureRandom().nextBytes(random);
+        StringBuilder hex = new StringBuilder();
+        for (byte b : random) hex.append(String.format("%02x", b & 255));
+        Files.copy(file.toPath(), new File(dir, "vault-" + System.currentTimeMillis() + "-" + hex + ".enc").toPath());
+        pruneBackups(dir, MAX_BACKUPS);
+    }
+
+    static void pruneBackups(File dir, int keep) {
+        File[] list = dir.listFiles(f -> f.isFile() && f.getName().startsWith("vault-") && f.getName().endsWith(".enc"));
+        if (list == null || list.length <= keep) return;
+        Arrays.sort(list, (a, b) -> {
+            int cmp = Long.compare(parseBackupTimestamp(b), parseBackupTimestamp(a));
+            if (cmp != 0) return cmp;
+            cmp = Long.compare(b.lastModified(), a.lastModified());
+            return cmp != 0 ? cmp : b.getName().compareTo(a.getName());
+        });
+        for (int i = keep; i < list.length; i++) {
+            //noinspection ResultOfMethodCallIgnored
+            list[i].delete();
+        }
+    }
+
+    private static long parseBackupTimestamp(File file) {
+        String name = file.getName();
+        if (!name.startsWith("vault-")) return file.lastModified();
+        String rest = name.substring("vault-".length());
+        int dash = rest.indexOf('-');
+        int dot = rest.indexOf('.');
+        int end = dash >= 0 ? dash : (dot >= 0 ? dot : rest.length());
+        try {
+            return Long.parseLong(rest.substring(0, end));
+        } catch (NumberFormatException ignored) {
+            return file.lastModified();
+        }
     }
 }

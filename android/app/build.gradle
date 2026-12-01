@@ -32,7 +32,9 @@ android {
             if (System.getenv('ANDROID_DEBUG_KEYSTORE')) signingConfig signingConfigs.stableDebug
         }
         release {
-            minifyEnabled false
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
             if (System.getenv('ANDROID_DEBUG_KEYSTORE')) signingConfig signingConfigs.stableDebug
         }
     }
