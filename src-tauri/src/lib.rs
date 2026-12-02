@@ -586,8 +586,10 @@ async fn webdav_upload(state: State<'_, AppState>) -> Result<Value, String> {
     ok(json!({}))
 }
 
-#[tauri::command]
-async fn webdav_download(state: State<'_, AppState>, password: String) -> Result<Value, String> {
+async fn fetch_remote_vault(
+    state: &State<'_, AppState>,
+    password: String,
+) -> Result<(webdav::Download, Zeroizing<String>, bool), String> {
     let (s, pw, password_changed) = {
         let mut v = state.vault.lock().map_err(|e| e.to_string())?;
         let s = v.settings()?;
@@ -613,6 +615,12 @@ async fn webdav_download(state: State<'_, AppState>, password: String) -> Result
     })
     .await
     .map_err(|e| e.to_string())??;
+    Ok((download, pw, password_changed))
+}
+
+#[tauri::command]
+async fn webdav_download(state: State<'_, AppState>, password: String) -> Result<Value, String> {
+    let (download, pw, password_changed) = fetch_remote_vault(&state, password).await?;
     state
         .vault
         .lock()
@@ -632,26 +640,7 @@ async fn webdav_download(state: State<'_, AppState>, password: String) -> Result
 
 #[tauri::command]
 async fn webdav_merge(state: State<'_, AppState>, password: String) -> Result<Value, String> {
-    let (s, pw) = {
-        let mut v = state.vault.lock().map_err(|e| e.to_string())?;
-        let s = v.settings()?;
-        let pw = if password.is_empty() {
-            v.password().ok_or_else(|| "请先解锁".to_string())?
-        } else {
-            Zeroizing::new(password)
-        };
-        (s, pw)
-    };
-    let download = tauri::async_runtime::spawn_blocking(move || {
-        webdav::get(
-            &s.webdav_url,
-            &s.webdav_path,
-            &s.webdav_user,
-            &s.webdav_password,
-        )
-    })
-    .await
-    .map_err(|e| e.to_string())??;
+    let (download, pw, _) = fetch_remote_vault(&state, password).await?;
     let summary = state.vault.lock().map_err(|e| e.to_string())?.merge_bytes(
         &download.bytes,
         &pw,

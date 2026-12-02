@@ -149,7 +149,7 @@ function renderSettings(s, initialTab = 'general', onRefresh) {
             <div class="about-mark">验</div>
             <div class="set-row-copy">
               <div class="set-row-title">验证器</div>
-              <div class="set-row-desc" id="about-ver">当前版本 v${esc(updateState.version || '1.0.10')}</div>
+              <div class="set-row-desc" id="about-ver">${updateState.version ? `当前版本 v${esc(updateState.version)}` : '当前版本加载中…'}</div>
             </div>
           </div>
         </section>

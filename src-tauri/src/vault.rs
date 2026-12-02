@@ -454,16 +454,25 @@ impl Vault {
         fs::read(&self.path).map_err(|_| "没有本地保险库".into())
     }
 
-    pub fn replace_bytes(&mut self, blob: &[u8], password: &str, etag: &str) -> Result<(), String> {
+    fn decrypt_remote_payload(
+        blob: &[u8],
+        password: &str,
+        auth_error: &str,
+    ) -> Result<Payload, String> {
         if blob.len() as u64 > MAX_VAULT_BYTES {
             return Err("远程保险库过大".into());
         }
-        let mut plain =
-            crypto::decrypt(blob, password).map_err(|_| "远程文件无法用当前密码解密")?;
+        let mut plain = crypto::decrypt(blob, password).map_err(|_| auth_error.to_string())?;
         let payload = serde_json::from_slice(&plain).map_err(|_| "远程保险库损坏");
         plain.zeroize();
-        let mut payload: Payload = payload?;
+        let payload: Payload = payload?;
         validate_payload(&payload).map_err(|_| "远程保险库损坏")?;
+        Ok(payload)
+    }
+
+    pub fn replace_bytes(&mut self, blob: &[u8], password: &str, etag: &str) -> Result<(), String> {
+        let mut payload =
+            Self::decrypt_remote_payload(blob, password, "远程文件无法用当前密码解密")?;
         if let Some(local) = self.payload.as_ref() {
             payload.settings.webdav_url = local.settings.webdav_url.clone();
             payload.settings.webdav_user = local.settings.webdav_user.clone();
@@ -488,15 +497,8 @@ impl Vault {
         etag: &str,
     ) -> Result<MergeSummary, String> {
         let mut merged = self.need()?.clone();
-        if blob.len() as u64 > MAX_VAULT_BYTES {
-            return Err("远程保险库过大".into());
-        }
-        let mut plain =
-            crypto::decrypt(blob, remote_password).map_err(|_| "远程文件无法用提供的主密码解密")?;
-        let remote = serde_json::from_slice(&plain).map_err(|_| "远程保险库损坏");
-        plain.zeroize();
-        let remote: Payload = remote?;
-        validate_payload(&remote).map_err(|_| "远程保险库损坏")?;
+        let remote =
+            Self::decrypt_remote_payload(blob, remote_password, "远程文件无法用提供的主密码解密")?;
         let summary = merge_account_lists(&mut merged.accounts, remote.accounts)?;
         merged.settings.webdav_etag = etag.to_string();
         self.backup()?;
