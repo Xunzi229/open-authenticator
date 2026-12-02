@@ -17,9 +17,14 @@
 - HTTPS WebDAV 同步密文（拉取前会在本地保留一份加密备份）
 - 独立目录的 [Android 应用](android/README.md)，支持扫码添加并在新增账号后自动上传 WebDAV
 
-## Android 界面示例
+## macOS 界面示例
 
-截图来自独立的演示应用，使用虚构账号和公开测试密钥；邮箱均已遮盖，二维码不含真实账号。正式应用仍禁止系统截图。
+|  |  |
+| :---: | :---: |
+| **深色首页**<br><img src="docs/screenshots/macos/home-dark.png" alt="macOS 深色验证码首页" width="280"> | **浅色首页**<br><img src="docs/screenshots/macos/home-light.png" alt="macOS 浅色验证码首页" width="280"> |
+| **常规设置**<br><img src="docs/screenshots/macos/settings.png" alt="macOS 常规设置" width="280"> | **导入导出**<br><img src="docs/screenshots/macos/import.png" alt="macOS 导入导出" width="280"> |
+
+## Android 界面示例
 
 |  |  |  |
 | :---: | :---: | :---: |
