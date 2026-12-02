@@ -160,18 +160,30 @@ final class UiStyle {
         private final UiStyle style;
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private int remain = 30;
+        private int period = 30;
 
         CountdownRing(Context context, UiStyle style) { super(context); this.style = style; setContentDescription("验证码剩余时间"); }
-        void update() { remain = 30 - (int)((System.currentTimeMillis() / 1000) % 30); invalidate(); }
+        void update() {
+            int r = 30 - (int) ((System.currentTimeMillis() / 1000) % 30);
+            update(r, 30);
+        }
+        void update(int remain, int period) {
+            this.period = Math.max(1, period);
+            this.remain = Math.max(1, Math.min(remain, this.period));
+            invalidate();
+        }
 
         @Override protected void onDraw(Canvas canvas) {
             super.onDraw(canvas);
             float center = getWidth() / 2f, radius = dp(getContext(), 14);
             paint.setStyle(Paint.Style.STROKE); paint.setStrokeWidth(dp(getContext(), 2.5f));
             paint.setColor(style.line); canvas.drawCircle(center, getHeight() / 2f, radius, paint);
-            paint.setColor(remain <= 5 ? style.danger : style.ok);
+            int ringColor = remain <= 5
+                    ? style.danger
+                    : (remain <= 10 ? Color.parseColor(style.dark ? "#ff9f0a" : "#d97706") : style.ok);
+            paint.setColor(ringColor);
             canvas.drawArc(new RectF(center - radius, getHeight() / 2f - radius, center + radius, getHeight() / 2f + radius),
-                    -90, remain * 12f, false, paint);
+                    -90, 360f * remain / period, false, paint);
             paint.setStyle(Paint.Style.FILL); paint.setColor(style.muted);
             paint.setTextSize(sp(getContext(), 10)); paint.setTextAlign(Paint.Align.CENTER);
             Paint.FontMetrics metrics = paint.getFontMetrics();

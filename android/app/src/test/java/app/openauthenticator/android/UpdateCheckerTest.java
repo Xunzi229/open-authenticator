@@ -48,4 +48,13 @@ public final class UpdateCheckerTest {
             assertEquals("镜像地址需以 https:// 开头", expected.getMessage());
         }
     }
+
+    @Test public void validatesSafeExternalUrls() {
+        assertTrue(UpdateChecker.isSafeExternalUrl("https://github.com/Xunzi229/open-authenticator"));
+        assertTrue(UpdateChecker.isSafeExternalUrl(" https://opensource.org/license/mit/ "));
+        assertFalse(UpdateChecker.isSafeExternalUrl("http://example.com/"));
+        assertFalse(UpdateChecker.isSafeExternalUrl("javascript:alert(1)"));
+        assertFalse(UpdateChecker.isSafeExternalUrl(""));
+        assertFalse(UpdateChecker.isSafeExternalUrl(null));
+    }
 }

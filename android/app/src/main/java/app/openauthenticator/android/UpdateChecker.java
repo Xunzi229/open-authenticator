@@ -5,16 +5,16 @@ import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
-import java.net.HttpURLConnection;
 import java.net.URI;
-import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 final class UpdateChecker {
     static final String PROJECT_URL = "https://github.com/Xunzi229/open-authenticator";
+    static final String LICENSE_URL = "https://opensource.org/license/mit/";
     static final String MIRROR_GH_PROXY = "https://gh-proxy.com/";
     static final String MIRROR_GHFAST = "https://ghfast.top/";
     static final String MIRROR_GHPROXY_NET = "https://ghproxy.net/";
@@ -28,6 +28,13 @@ final class UpdateChecker {
     private static final String LATEST_API = "https://api.github.com/repos/Xunzi229/open-authenticator/releases/latest";
     private static final int MAX_RESPONSE_BYTES = 256 * 1024;
     private static final Pattern VERSION = Pattern.compile("^[vV]?(\\d+)\\.(\\d+)\\.(\\d+)(?:-([0-9A-Za-z.-]+))?(?:\\+.*)?$");
+    private static final okhttp3.OkHttpClient CLIENT = new okhttp3.OkHttpClient.Builder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
+            .callTimeout(12, TimeUnit.SECONDS)
+            .build();
 
     static final class Result {
         final String latestVersion;
@@ -46,26 +53,29 @@ final class UpdateChecker {
     }
 
     static Result check(String currentVersion) throws Exception {
-        HttpURLConnection connection = (HttpURLConnection) new URL(LATEST_API).openConnection();
-        connection.setConnectTimeout(12000);
-        connection.setReadTimeout(12000);
-        connection.setInstanceFollowRedirects(false);
-        connection.setRequestProperty("Accept", "application/vnd.github+json");
-        connection.setRequestProperty("User-Agent", "OpenAuthenticator-Android/" + currentVersion);
-        try {
-            int status = connection.getResponseCode();
+        okhttp3.Request request = new okhttp3.Request.Builder()
+                .url(LATEST_API)
+                .header("Accept", "application/vnd.github+json")
+                .header("User-Agent", "OpenAuthenticator-Android/" + currentVersion)
+                .get()
+                .build();
+        try (okhttp3.Response response = CLIENT.newCall(request).execute()) {
+            int status = response.code();
             if (status != 200) throw new IllegalStateException("GitHub 检查失败（HTTP " + status + "）");
-            if (connection.getContentLengthLong() > MAX_RESPONSE_BYTES) throw new IllegalStateException("更新信息过大");
+            okhttp3.ResponseBody body = response.body();
+            if (body == null) throw new IllegalStateException("更新信息为空");
+            if (body.contentLength() > MAX_RESPONSE_BYTES) throw new IllegalStateException("更新信息过大");
             ByteArrayOutputStream output = new ByteArrayOutputStream();
-            try (InputStream input = connection.getInputStream()) {
-                byte[] buffer = new byte[4096]; int count;
+            try (InputStream input = body.byteStream()) {
+                byte[] buffer = new byte[4096];
+                int count;
                 while ((count = input.read(buffer)) != -1) {
                     if (output.size() + count > MAX_RESPONSE_BYTES) throw new IllegalStateException("更新信息过大");
                     output.write(buffer, 0, count);
                 }
             }
             return parseReleaseJson(currentVersion, output.toString(StandardCharsets.UTF_8.name()));
-        } finally { connection.disconnect(); }
+        }
     }
 
     static Result parseReleaseJson(String currentVersion, String rawJson) throws Exception {
@@ -98,6 +108,20 @@ final class UpdateChecker {
             }
         }
         return new Result(latest, url, apkUrl, apkName, compare(latest, currentVersion) > 0);
+    }
+
+    static boolean isSafeExternalUrl(String raw) {
+        if (raw == null) return false;
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) return false;
+        try {
+            URI uri = new URI(trimmed);
+            return "https".equalsIgnoreCase(uri.getScheme())
+                    && uri.getHost() != null
+                    && !uri.getHost().isEmpty();
+        } catch (Exception ignored) {
+            return false;
+        }
     }
 
     static boolean isValidDownloadUrl(String url) {

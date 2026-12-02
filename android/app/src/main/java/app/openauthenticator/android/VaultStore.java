@@ -80,8 +80,14 @@ final class VaultStore {
     void verifyPassword(String candidate) throws Exception {
         if (!exists()) throw new IllegalStateException("还没有保险库");
         if (candidate == null || candidate.isEmpty()) throw new IllegalArgumentException("请输入主密码");
-        try { VaultCodec.decrypt(Files.readAllBytes(file.toPath()), candidate); }
-        catch (Exception error) { throw new IllegalArgumentException("当前主密码错误"); }
+        if (failures > 0) Thread.sleep(Math.min(4000, 350L << Math.min(failures, 4)));
+        try {
+            VaultCodec.decrypt(Files.readAllBytes(file.toPath()), candidate);
+            failures = 0;
+        } catch (Exception error) {
+            failures++;
+            throw new IllegalArgumentException("当前主密码错误");
+        }
     }
 
     JSONObject data() { checkLock(); return payload; }
@@ -205,34 +211,49 @@ final class VaultStore {
         save(payload, newPassword); password = newPassword; touch();
     }
 
-    void replaceRemote(byte[] blob, String etag) throws Exception {
-        checkLock();
-        JSONObject remote;
+    private static JSONObject decryptRemote(byte[] blob, String remotePassword, String authErrorMessage) throws Exception {
         try {
-            remote = VaultCodec.decrypt(blob, password);
+            return VaultCodec.decrypt(blob, remotePassword);
         } catch (IllegalArgumentException error) {
             if ("主密码错误".equals(error.getMessage()))
-                throw new IllegalArgumentException("远程文件无法用当前密码解密");
+                throw new IllegalArgumentException(authErrorMessage);
             throw error;
         }
+    }
+
+    boolean replaceRemote(byte[] blob, String etag) throws Exception {
+        return replaceRemote(blob, null, etag);
+    }
+
+    boolean replaceRemote(byte[] blob, String remotePassword, String etag) throws Exception {
+        checkLock();
+        String effectivePassword = (remotePassword == null || remotePassword.isEmpty()) ? password : remotePassword;
+        boolean passwordChanged = !effectivePassword.equals(password);
+        JSONObject remote = decryptRemote(
+                blob,
+                effectivePassword,
+                passwordChanged ? "远程文件无法用提供的主密码解密" : "远程文件无法用当前密码解密");
         JSONObject current = settings(), received = remote.optJSONObject("settings");
         if (received == null) received = new JSONObject();
         for (String field : new String[]{"webdav_url", "webdav_user", "webdav_password", "webdav_path"}) received.put(field, current.optString(field));
         received.put("webdav_etag", etag);
         remote.put("settings", received);
-        backup(); save(remote, password); payload = remote; touch();
+        backup(); save(remote, effectivePassword); payload = remote; password = effectivePassword; touch();
+        return passwordChanged;
     }
 
     MergeResult mergeRemote(byte[] blob, String etag) throws Exception {
+        return mergeRemote(blob, null, etag);
+    }
+
+    MergeResult mergeRemote(byte[] blob, String remotePassword, String etag) throws Exception {
         checkLock();
-        JSONObject remote;
-        try {
-            remote = VaultCodec.decrypt(blob, password);
-        } catch (IllegalArgumentException error) {
-            if ("主密码错误".equals(error.getMessage()))
-                throw new IllegalArgumentException("远程文件无法用当前密码解密");
-            throw error;
-        }
+        String effectivePassword = (remotePassword == null || remotePassword.isEmpty()) ? password : remotePassword;
+        boolean customPassword = !effectivePassword.equals(password);
+        JSONObject remote = decryptRemote(
+                blob,
+                effectivePassword,
+                customPassword ? "远程文件无法用提供的主密码解密" : "远程文件无法用当前密码解密");
         JSONObject next = new JSONObject(payload.toString());
         MergeResult result = mergeAccountArrays(next.getJSONArray("accounts"), remote.getJSONArray("accounts"));
         JSONObject nextSettings = next.optJSONObject("settings");
