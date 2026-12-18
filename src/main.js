@@ -26,6 +26,8 @@ async function refresh() {
   state.codes = snap.codes || {}
   state.remains = snap.remains || {}
   state.settings = snap.settings || {}
+  const alfredToggle = $('alfred-enabled')
+  if (alfredToggle) alfredToggle.checked = state.settings.alfred_enabled
   if (snap.version && snap.version !== updateState.version) {
     updateState.version = String(snap.version)
     reconcileCachedUpdate()

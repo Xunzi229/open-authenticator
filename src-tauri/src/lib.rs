@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+mod alfred;
 mod bio;
 mod crypto;
 mod passwordless;
@@ -41,7 +43,10 @@ fn quit_app(app: &tauri::AppHandle) {
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     let show = MenuItem::with_id(app, "show", "显示窗口", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show, &quit])?;
+    let menu = Menu::with_items(app, &[&show])?;
+    #[cfg(target_os = "macos")]
+    alfred::setup(app, &menu)?;
+    menu.append(&quit)?;
     let icon = app
         .default_window_icon()
         .cloned()
@@ -53,6 +58,8 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => show_main(app),
+            #[cfg(target_os = "macos")]
+            "alfred_search" => alfred::toggle(app),
             "quit" => quit_app(app),
             _ => {}
         })
@@ -172,6 +179,10 @@ fn activity(state: State<AppState>) -> Result<Value, String> {
 
 #[tauri::command]
 fn snapshot(state: State<AppState>) -> Result<Value, String> {
+    #[cfg(target_os = "macos")]
+    let alfred_enabled = Some(alfred::enabled());
+    #[cfg(not(target_os = "macos"))]
+    let alfred_enabled: Option<bool> = None;
     let mut v = state.vault.lock().map_err(|e| e.to_string())?;
     let accounts = v.accounts()?;
     let settings = v.settings()?;
@@ -207,7 +218,8 @@ fn snapshot(state: State<AppState>) -> Result<Value, String> {
             "webdav_has_password": !settings.webdav_password.is_empty(),
             "autolock_seconds": settings.autolock_seconds,
             "clipboard_clear_seconds": settings.clipboard_clear_seconds,
-            "passwordless": passwordless::enabled()
+            "passwordless": passwordless::enabled(),
+            "alfred_enabled": alfred_enabled
         }
     }))
 }
@@ -784,6 +796,8 @@ pub fn run() {
             export_data,
             account_qr,
             save_settings,
+            #[cfg(target_os = "macos")]
+            alfred::set_alfred_enabled,
             change_password,
             webdav_upload,
             webdav_download,
@@ -805,7 +819,12 @@ pub fn run() {
     #[cfg(target_os = "macos")]
     app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
-    app.run(|_, _| {});
+    app.run(|_app, _event| {
+        #[cfg(target_os = "macos")]
+        if matches!(_event, tauri::RunEvent::Exit) {
+            alfred::stop(_app);
+        }
+    });
 }
 
 #[cfg(test)]

@@ -366,6 +366,11 @@ impl Vault {
         Ok(self.need()?.accounts.clone())
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn unlocked_payload(&mut self) -> Result<&Payload, String> {
+        Ok(self.need()?)
+    }
+
     pub fn get(&mut self, id: &str) -> Result<Account, String> {
         self.need()?
             .accounts

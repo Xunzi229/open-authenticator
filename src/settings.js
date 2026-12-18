@@ -87,6 +87,21 @@ function renderSettings(s, initialTab = 'general', onRefresh) {
             </span>
           </label>
         </section>
+
+        ${s.alfred_enabled == null ? '' : `
+          <p class="sec-title">快捷搜索</p>
+          <section class="block block-tight">
+            <label class="switch-row">
+              <span class="set-row-copy">
+                <span class="set-row-title">启用 Alfred 搜索</span>
+                <span class="set-row-desc">解锁后可用 otp 搜索账号，按 ⌘↩ 复制验证码。仅在本机生效。</span>
+              </span>
+              <span class="switch">
+                <input type="checkbox" id="alfred-enabled"${s.alfred_enabled ? ' checked' : ''} />
+                <span class="switch-track" aria-hidden="true"></span>
+              </span>
+            </label>
+          </section>`}
       </div>
 
       <div class="pane" data-pane="sync" role="tabpanel">
@@ -214,6 +229,17 @@ function renderSettings(s, initialTab = 'general', onRefresh) {
     el.classList.toggle('ok', ok)
     el.textContent = text || ''
   }
+  $('alfred-enabled')?.addEventListener('change', async (event) => {
+    const toggle = event.target
+    try {
+      await call('set_alfred_enabled', { enabled: toggle.checked })
+      state.settings.alfred_enabled = toggle.checked
+      setFootMsg('')
+    } catch (error) {
+      toggle.checked = state.settings.alfred_enabled
+      setFootMsg(error.message)
+    }
+  })
   const setInlineMsg = (id, text, kind = 'err') => {
     const el = $(id)
     if (!el) return
